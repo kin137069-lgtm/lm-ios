@@ -644,8 +644,7 @@ bool drawSettingsTab() {
     if (recomp::menu::Button("Edit controls")) {
         touch::setEditing(true);
     }
-    recomp::menu::ItemTooltip("Move and resize the touch controls: tap a control to select it, drag to move it, use the Size slider, hide or show the D-pad. Done saves. "
-                              "The gear button at the top of the screen opens this too.");
+    recomp::menu::ItemTooltip("Move and resize the touch controls: tap a control to select it, drag to move it, use the Size slider, hide or show the D-pad. Done saves.");
     any |= recomp::menu::Checkbox("Vibration", &m.haptics);
     recomp::menu::ItemTooltip("Taps on the touch controls, and the game's rumble while you play with them.");
 

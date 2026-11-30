@@ -2,7 +2,7 @@
 //  - left: Control Stick in an octagonal gate (fixed, or floating where the thumb lands);
 //  - right: two big buttons on the bottom row, A (action) and R (hold to vacuum), smaller B
 //    above between them; the C-Stick's job is done by dragging on empty screen instead;
-//  - top edge, small and out of the way: X, Y, Z, L, START, the menu button and the gear;
+//  - top edge, small and out of the way: X, Y, Z, L, START and the menu button;
 //  - the D-pad is hidden by default (it does nothing in normal play: it only switches the
 //    Game Boy Horror display inside the GBH screens) and can be shown again from the editor.
 // Smoked-glass look drawn with ImGui (no image files): tinted bodies, rims, top shine, a glow and a
@@ -14,9 +14,8 @@
 // reads the pad (pulse bits). The D-pad sends one press per new direction, then, after 0.4 s of
 // holding, repeat presses every 0.15 s (menus step once per tap, never twice).
 //
-// Layout editor (F1 > iPhone > "Edit controls", or the gear button at the top of the
-// screen): tap a control to select it, drag to move it, a Size slider resizes it 0.5x-2.0x;
-// saved in settings.ini [mobile.touch]. Drag to aim (Camera control = Drag, on by default)
+// Layout editor (F1 > iPhone > "Edit controls"): tap a control to select it, drag to move
+// it, a Size slider resizes it 0.5x-2.0x; saved in settings.ini [mobile.touch]. Drag to aim (Camera control = Drag, on by default)
 // hides the on-screen C-Stick: a drag on empty screen aims the flashlight / Poltergust
 // instead (this game has no moving camera). The drag is velocity-based: the aim only moves
 // while the finger moves, and stops when the finger stops (the game turns a held C-stick
@@ -495,25 +494,6 @@ void aimDrag(ImVec2 p) {
     sCY.store(int(std::lround(deadzone(y))));
 }
 
-// ---- Gear button: opens the layout editor ------------------------------------------------
-// A small gear on the top edge, in the free strip between L and the Menu button, that opens
-// the same editor as F1 > iPhone > "Edit controls". Not a Control: it never feeds the game,
-// it is not movable, and it hides with the menu open or while editing. Its centre/radius are
-// set by draw() (the hit test reads the last drawn values).
-// The strip: L ends at x = +325 reference units from the left edge, Menu starts at
-// centre - 108 (START at centre + 28), X sits at centre - 270 (left edge centre - 306);
-// the gear at centre - 400, diameter 120, clears all three.
-constexpr ImVec2 kGearOff{-400, -72};  // reference units from the top-centre anchor
-constexpr float kGearSize = 120.0f;    // diameter, reference units
-ImVec2 sGearC{};
-float sGearR = 0;  // 0 = hidden (no hit target)
-
-float gearScale() { return sSafe.w / kRefHeight * float(ms().touchSize) / 100.0f; }
-ImVec2 gearCentre() { return place(Anchor::TC, kGearOff, gearScale()); }
-bool gearHit(ImVec2 p) {
-    return sGearR > 0 && std::hypot(p.x - sGearC.x, p.y - sGearC.y) <= sGearR * 1.18f;
-}
-
 void build() {
     // Changing Touch Size / Control Stick mode moves controls under a finger that is still down:
     // release everything and ignore those fingers until they lift.
@@ -543,8 +523,7 @@ void build() {
     if (!ms().dragAim)
         add({.kind = Kind::Stick, .name = "C-Stick", .anchor = Anchor::BR, .off = {-880, 320}, .size = 88, .accent = kYellowC,
              .tinted = true, .text = "C", .cStick = true});
-    // Top edge, small and out of the way: L, X, Y, Z, START (plus the gear button for the
-    // editor and the existing menu button).
+    // Top edge, small and out of the way: L, X, Y, Z, START (plus the existing menu button).
     add({.kind = Kind::Trigger, .name = "L", .bit = PAD_TRIGGER_L, .anchor = Anchor::TL, .off = {200, -95}, .size = 170, .size2 = 72,
          .accent = kGreyLight, .text = "L"});
     add({.kind = Kind::Round, .name = "X", .bit = PAD_BUTTON_X, .anchor = Anchor::TC, .off = {-270, -72}, .size = 72,
@@ -867,13 +846,6 @@ bool begin(SDL_FingerID f, ImVec2 p) {
         mouseDown(f, p);
         return false;
     }
-    // Gear button: opens the layout editor (not a Control: it never feeds the game).
-    if (sVisible && !recomp::menu::isOpen() && gearHit(p)) {
-        setEditing(true);
-        haptic();
-        sessionlog::line("touch", "gear button: layout editor opened");
-        return true;
-    }
     if (sVisible || menuButtonOnly()) {
         const bool menuOpen = recomp::menu::isOpen();
         int found = -1;
@@ -1038,28 +1010,6 @@ void paintRound(ImDrawList* dl, const Control& c, float a) {
         strokeText(dl, top, r * (word ? 0.30f : 0.84f), c.text, letterColour(base, colourful), std::clamp(a * 1.2f + 0.15f, 0.0f, 1.0f),
                    word ? 0.19f : 0.17f);
     }
-}
-
-// The gear button (top edge): a smoked-glass round button like the others, with a cog drawn
-// from primitives (a ring of teeth, a darker hub, a light centre dot).
-void paintGear(ImDrawList* dl, float a) {
-    const ImVec2 c = sGearC;
-    const float r = sGearR;
-    const Rgb base = kGreyLight;
-    const Pts footprint = circlePts(c, r);
-    dropShadow(dl, footprint, r * 0.10f, 0.55f * a);
-    plastic(dl, footprint, darker(base, 0.45f), a, 0.6f, 0.0f);  // side wall
-    const Pts body = circlePts(ImVec2(c.x, c.y - r * 0.10f), r * 0.97f);
-    plastic(dl, body, base, a, 1.0f, 0.12f);
-    outline(dl, body, col(darker(base, 0.55f), 0.9f * a), std::max(1.5f, r * 0.045f));
-    glint(dl, ImVec2(c.x - 0.34f * r, c.y - 0.40f * r), ImVec2(0.30f * r, 0.15f * r), a);
-    for (int i = 0; i < 8; i++) {  // teeth around the rim
-        const float ang = 2.0f * kPi * float(i) / 8.0f;
-        dl->AddCircleFilled(ImVec2(c.x + std::cos(ang) * r * 0.92f, c.y + std::sin(ang) * r * 0.92f), r * 0.16f,
-                            col(lighter(base, 0.10f), a), 12);
-    }
-    dl->AddCircleFilled(c, r * 0.46f, col(darker(base, 0.45f), a), 32);  // hub
-    dl->AddCircleFilled(c, r * 0.18f, col(lighter(base, 0.55f), a), 20);  // centre dot
 }
 
 // X / Y: a curved bean around A. One mesh: every outline point (outer arc, rounded end, inner arc,
@@ -1440,10 +1390,6 @@ bool handleEvent(const SDL_Event& ev) {
         if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
             const ImVec2 p(ev.button.x, ev.button.y);
             if (sEditing) return begin(kMouseFinger, p);  // the editor: select and drag a control
-            if (sVisible && !recomp::menu::isOpen() && gearHit(p)) {
-                setEditing(true);
-                return true;
-            }
             for (size_t i = 0; i < sCtl.size() && sVisible; i++)
                 if (!sCtl[i].owned && !sCtl[i].hidden && hit(sCtl[i], p, true) && !recomp::menu::isOpen()) {
                     controlDown(int(i), kMouseFinger, p);
@@ -1454,6 +1400,7 @@ bool handleEvent(const SDL_Event& ev) {
                 sDragFinger = kMouseFinger;
                 sDragLast = p;
                 sDragLastTime = now();
+                sFingerPos[kMouseFinger] = p;  // "Show touch points": this finger's position
                 sCX = sCY = 0;
                 return true;
             }
@@ -1522,15 +1469,6 @@ void draw() {
         }
     }
     if (sEditing) drawEditor();
-    // Gear button: the top edge, between L and the Menu button. Hidden with the menu open
-    // or while editing (the editor has its own Done button); no hit target while hidden.
-    if (sVisible && !menuOpen && !sEditing) {
-        sGearC = gearCentre();
-        sGearR = kGearSize * 0.5f * gearScale();
-        paintGear(dl, a);
-    } else {
-        sGearR = 0;
-    }
     // "Show touch points" (F1 > iPhone): a marker at every active finger, so a screen
     // recording shows where the fingers are. Debug aid only, drawn last so it sits on top
     // of the game and the controls, never intercepts input (it only reads sFingerPos),
