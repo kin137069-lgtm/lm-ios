@@ -371,6 +371,10 @@ struct MobileSettings {
     // inside the GBH screens), so it is hidden by default; the layout editor (gear button)
     // and the iPhone tab can show it again.
     bool dpadHidden = true;
+    // "Show touch points" (touch_pad.cpp): a marker at every active finger, so a screen
+    // recording shows where the fingers are. Debug aid only, off by default; it never
+    // touches input behaviour.
+    bool showTouchPoints = false;
     // Drag to aim (touch_pad.cpp): drag on empty screen aims the flashlight / Poltergust
     // (the C-Stick's job) instead of the on-screen C-Stick. There is no camera to control in
     // this game (fixed per room). The drag is velocity-based, not positional: the game turns

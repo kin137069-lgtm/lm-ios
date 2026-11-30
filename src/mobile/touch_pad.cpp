@@ -346,6 +346,11 @@ SDL_FingerID sMouseFinger = 0;
 ImVec2 sMouseStart{}, sMouseLast{};
 bool sMouseScrolling = false;
 std::map<SDL_FingerID, int> sOwner;  // finger -> control index
+std::map<SDL_FingerID, ImVec2> sFingerPos;  // last known position of each active touch
+// finger, for "Show touch points" (F1 > iPhone): a marker at every finger, so a screen
+// recording shows where the fingers are. Updated on begin/move for every tracked finger
+// (drag, edit, owned controls, ImGui mouse), erased when the finger lifts or its session
+// is ended. Costs nothing when the toggle is off (the map is written, never read).
 std::vector<SDL_FingerID> sIgnoreUntilUp;  // fingers whose control moved under them (layout rebuilt)
 bool sLastDragAim = false;
 
@@ -686,6 +691,7 @@ void controlDown(int idx, SDL_FingerID f, ImVec2 p) {
     c.pressed = true;
     if (c.kind != Kind::Stick && c.kind != Kind::DPad) c.ripple = 0.0f;
     sOwner[f] = idx;
+    sFingerPos[f] = p;  // "Show touch points": this finger's position
     switch (c.kind) {
     case Kind::Stick:
         if (!c.cStick && ms().floatingStick) c.c = p;
@@ -757,6 +763,7 @@ void mouseDown(SDL_FingerID f, ImVec2 p) {
     sMouseDown = true;
     sMouseFinger = f;
     sMouseStart = sMouseLast = p;
+    sFingerPos[f] = p;  // "Show touch points": this finger's position
     sMouseScrolling = false;
     sFling = false;  // a touch stops a glide
     sScrollVel = ImVec2(0, 0);
@@ -848,6 +855,7 @@ bool begin(SDL_FingerID f, ImVec2 p) {
                 sSelected = found;
                 sEditFinger = f;
                 sEditStart = p;
+                sFingerPos[f] = p;  // "Show touch points": this finger's position
                 const auto it = sLayout.find(sCtl[size_t(found)].name);
                 sEditDx0 = it == sLayout.end() ? 0.0f : it->second.dx;
                 sEditDy0 = it == sLayout.end() ? 0.0f : it->second.dy;
@@ -893,6 +901,7 @@ bool begin(SDL_FingerID f, ImVec2 p) {
         sDragFinger = f;
         sDragLast = p;
         sDragLastTime = now();
+        sFingerPos[f] = p;  // "Show touch points": this finger's position
         sCX = sCY = 0;
         return true;
     }
@@ -902,6 +911,9 @@ bool begin(SDL_FingerID f, ImVec2 p) {
 
 bool move(SDL_FingerID f, ImVec2 p) {
     if (std::find(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f) != sIgnoreUntilUp.end()) return true;
+    // "Show touch points": keep every tracked finger's last known position for the marker.
+    if (f == sDragFinger || f == sEditFinger || sOwner.count(f) || (sMouseDown && sMouseFinger == f))
+        sFingerPos[f] = p;
     // Layout editor: move the selected control, live, without a rebuild. One control at a
     // time, 1:1 with the finger (the delta is in screen points, converted to reference units).
     if (sEditing && f == sEditFinger && sSelected >= 0) {
@@ -948,6 +960,7 @@ bool move(SDL_FingerID f, ImVec2 p) {
 }
 
 bool end(SDL_FingerID f) {
+    sFingerPos.erase(f);  // "Show touch points": the finger is gone, its marker goes too
     const bool ignored = std::find(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f) != sIgnoreUntilUp.end();
     sIgnoreUntilUp.erase(std::remove(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f), sIgnoreUntilUp.end());
     // Layout editor: the moved position is saved when the drag ends.
@@ -1376,6 +1389,7 @@ void setEditing(bool on) {
     if (on == sEditing) return;
     if (on) {
         releaseAll();  // no button stays pressed while the layout is edited
+        if (sDragFinger != 0) sFingerPos.erase(sDragFinger);  // "Show touch points": its marker goes too
         sDragFinger = 0;  // a drag in progress stops aiming too
         sEditorRect = ImRect();
         if (recomp::menu::isOpen()) recomp::menu::toggle("iPhone");  // the editor is in game, not in the menu
@@ -1397,6 +1411,7 @@ void releaseAll() {
     for (const auto& [f, idx] : sOwner) {
         if (sCtl[size_t(idx)].menu) sCtl[size_t(idx)].pressed = false;  // a cancelled tap opens nothing
         controlUp(idx);
+        sFingerPos.erase(f);  // "Show touch points": the released finger's marker goes too
     }
     sOwner.clear();
     for (auto& c : sCtl) {
@@ -1468,6 +1483,7 @@ void draw() {
     // mid-drag: then the C-stick returns to neutral too.
     if (sDragFinger != 0) {
         if (!ms().dragAim || sPadConnected || recomp::menu::isOpen()) {
+            sFingerPos.erase(sDragFinger);  // "Show touch points": its marker goes too
             sDragFinger = 0;
             sCX = sCY = 0;
         } else if (now() - sDragLastTime > 0.05) {
@@ -1514,6 +1530,18 @@ void draw() {
         paintGear(dl, a);
     } else {
         sGearR = 0;
+    }
+    // "Show touch points" (F1 > iPhone): a marker at every active finger, so a screen
+    // recording shows where the fingers are. Debug aid only, drawn last so it sits on top
+    // of the game and the controls, never intercepts input (it only reads sFingerPos),
+    // hidden with the menu open, and costs a few draw calls only. Works with touch
+    // controls off (the drag finger is the important one) and in Drag mode.
+    if (ms().showTouchPoints && !menuOpen) {
+        for (const auto& [f, p] : sFingerPos) {
+            (void)f;
+            dl->AddCircleFilled(p, 11.0f, col(kWhite, 0.85f), 24);
+            dl->AddCircle(p, 11.0f, col(kBlack, 0.85f), 24, 2.0f);
+        }
     }
 }
 

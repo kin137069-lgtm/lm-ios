@@ -635,6 +635,12 @@ bool drawSettingsTab() {
         }
         recomp::menu::ItemTooltip("The D-pad is hidden by default: it does nothing in normal play. Turn it on to show it again (it can also be shown from the layout editor).");
     }
+    {
+        // "Show touch points": a marker at every active finger, so a screen recording
+        // shows where the fingers are. Debug aid only, off by default.
+        any |= recomp::menu::Checkbox("Show touch points", &m.showTouchPoints);
+        recomp::menu::ItemTooltip("Shows a dot at each finger while you play, so a screen recording shows where your fingers are. Off by default; it does not change how the controls work.");
+    }
     if (recomp::menu::Button("Edit controls")) {
         touch::setEditing(true);
     }

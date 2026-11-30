@@ -85,6 +85,7 @@ std::vector<Field> fields() {
         flag("mobile", "floating_stick", sSettings.mobile.floatingStick),
         flag("mobile", "haptics", sSettings.mobile.haptics),
         flag("mobile", "dpad_hidden", sSettings.mobile.dpadHidden),
+        flag("mobile", "show_touch_points", sSettings.mobile.showTouchPoints),
         flag("mobile", "drag_aim", sSettings.mobile.dragAim),
         flag("mobile", "drag_aim_set", sSettings.mobile.dragAimSet),
         num("mobile", "drag_sensitivity", sSettings.mobile.dragSensitivity),
