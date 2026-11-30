@@ -25,6 +25,8 @@ bool scrollFor(const ImRect& region, ImVec2& delta, ImVec2& start);
 // Layout editor (the "Edit controls" row in F1 > iPhone): move / resize the controls.
 bool editing();
 void setEditing(bool on);
+void clearSavedLayout();  // drop the editor's saved overrides (build-3 migration: the old
+                          // default layout is gone, so overrides made against it are dropped)
 
 // Guest thread (PADRead).
 void applyPad(PADStatus* status);

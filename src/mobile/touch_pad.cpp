@@ -1,9 +1,10 @@
-// On-screen GameCube controller (docs/IOS.md "Touch controls"). The phone kit's behaviour (same in
-// every port) with the GameCube's layout:
-//  - left: Control Stick in an octagonal gate (fixed, or floating where the thumb lands), D-pad above;
-//  - right: big A, small B to its lower left, kidney-shaped X (right) and Y (top) around A,
-//    C-Stick to the lower left of the cluster;
-//  - top: analog L and R triggers in the corners, Z under R, START and the menu button in the middle.
+// On-screen GameCube controller (docs/IOS.md "Touch controls"). Phone-like by default:
+//  - left: Control Stick in an octagonal gate (fixed, or floating where the thumb lands);
+//  - right: two big buttons on the bottom row, A (action) and R (hold to vacuum), smaller B
+//    above between them; the C-Stick's job is done by dragging on empty screen instead;
+//  - top edge, small and out of the way: X, Y, Z, L, START, the menu button and the gear;
+//  - the D-pad is hidden by default (it does nothing in normal play: it only switches the
+//    Game Boy Horror display inside the GBH screens) and can be shown again from the editor.
 // Smoked-glass look drawn with ImGui (no image files): tinted bodies, rims, top shine, a glow and a
 // small press-in on touch, haptic taps. Constant opacity (no idle dimming). Hidden while a physical
 // controller is connected. Fingers that do not land on a control go to ImGui as a mouse (the F1
@@ -14,10 +15,12 @@
 // holding, repeat presses every 0.15 s (menus step once per tap, never twice).
 //
 // Layout editor (F1 > iPhone > "Edit controls", or the gear button at the top of the
-// screen): tap a control to select it, drag to move it (A/B/X/Y move as a group), a Size
-// slider resizes it 0.5x-2.0x; saved in settings.ini [mobile.touch]. Drag to aim (Camera
-// control = Drag, on by default) hides the on-screen C-Stick: a drag on empty screen aims
-// the flashlight / Poltergust instead (this game has no moving camera).
+// screen): tap a control to select it, drag to move it, a Size slider resizes it 0.5x-2.0x;
+// saved in settings.ini [mobile.touch]. Drag to aim (Camera control = Drag, on by default)
+// hides the on-screen C-Stick: a drag on empty screen aims the flashlight / Poltergust
+// instead (this game has no moving camera). The drag is velocity-based: the aim only moves
+// while the finger moves, and stops when the finger stops (the game turns a held C-stick
+// deflection into continuous rotation, so holding a deflection would keep spinning Luigi).
 #include "mobile/touch_pad.h"
 
 #include "mobile/mobile.h"
@@ -302,10 +305,11 @@ struct Control {
     Rgb accent{1, 1, 1};
     bool tinted = false;  // body tinted with the accent (A, B, Z, C) instead of neutral glass
     const char* text = nullptr;
-    bool face = false;    // A/B/X/Y: a finger slides from one to another
+    bool face = false;    // A/B: a finger slides from one to another
     bool cStick = false;
     bool menu = false;    // opens/closes the F1 menu (no game button)
     bool rightTrigger = false;
+    bool hidden = false;  // not drawn, not hittable (the D-pad, hidden by default)
 
     // Layout (screen units, ImGui).
     ImVec2 c{};
@@ -348,24 +352,30 @@ bool sLastDragAim = false;
 // ---- Layout editor ---------------------------------------------------------------
 // Per-control layout overrides (the editor; settings.ini [mobile.touch], one line per control:
 // "<name>=<dx> <dy> <scale>"): offsets in reference units (x right, y up from the default
-// position) and a size multiplier (1 = default). A/B/X/Y move as a group (their beans are drawn
-// around A's centre), so they share one offset.
+// position) and a size multiplier (1 = default). Every control moves and resizes on its own.
 struct LayoutOverride { float dx = 0, dy = 0, scale = 1; };
 std::map<std::string, LayoutOverride> sLayout;
 bool sEditing = false;        // the layout editor is open (in game, menu closed)
 int sSelected = -1;           // index into sCtl, or -1
 SDL_FingerID sEditFinger = 0; // finger dragging the selected control (0 = none)
 ImVec2 sEditStart{};          // where the edit drag started (screen units)
-float sEditDx0 = 0, sEditDy0 = 0;  // the dragged group's offset when the drag started
+float sEditDx0 = 0, sEditDy0 = 0;  // the dragged control's offset when the drag started
+ImRect sEditorRect{};         // the editor panel's rectangle (screen units): taps inside it
+                              // belong to ImGui (Size slider, buttons), never to a control
 
 // ---- Drag to aim -------------------------------------------------------------------
-// Drag on empty screen aims the flashlight / Poltergust (the C-Stick's job). Positional:
-// displacement -> deflection, full at kDragFull points, with a dead zone. There is no camera
-// to control in this game (fixed per room).
+// Drag on empty screen aims the flashlight / Poltergust (the C-Stick's job). Velocity-based:
+// the finger's MOVEMENT -> C-stick deflection, full at kDragFullVel points per second of
+// finger travel, with a dead zone. There is no camera to control in this game (fixed per
+// room), and the drag is NOT positional: the game turns a held C-stick deflection into
+// continuous rotation (hold left and Luigi keeps spinning), so a held finger must not hold
+// a deflection. The deflection is only refreshed by move events; draw() returns the C-stick
+// to neutral once the finger has stopped moving (see the still-finger check there).
 SDL_FingerID sDragFinger = 0;  // finger aiming by drag (0 = none)
-ImVec2 sDragAnchor{};          // where the drag started (screen units)
-constexpr float kDragFull = 120.0f;  // drag (points) for full C-stick deflection
-constexpr float kDragDead = 0.05f;   // dead zone, fraction of full deflection
+ImVec2 sDragLast{};            // where the drag finger was on its last move (screen units)
+double sDragLastTime = 0;      // when that move arrived
+constexpr float kDragFullVel = 600.0f;  // drag speed (pt/s) for full C-stick deflection
+constexpr float kDragDead = 0.05f;      // dead zone, fraction of full deflection
 bool sDrawnOnce = false;       // draw() has run: the game is up (not the disc page)
 
 void resetLayout() { sLayout.clear(); }
@@ -438,29 +448,28 @@ void resizeControl(Control& c) {
     applySize(c);
 }
 
-// The editor's Reset: one control back to its default place and size (A/B/X/Y as a group).
+// The editor's Reset: one control back to its default place and size.
 void resetControl(int idx) {
     Control& c = sCtl[size_t(idx)];
-    if (c.face) {
-        for (const char* n : {"A", "B", "X", "Y"}) sLayout.erase(n);
-        for (auto& o : sCtl)
-            if (o.face) {
-                reposition(o);
-                resizeControl(o);
-            }
-    } else {
-        sLayout.erase(c.name);
-        reposition(c);
-        resizeControl(c);
-    }
+    sLayout.erase(c.name);
+    reposition(c);
+    resizeControl(c);
 }
 
-// Drag to aim: the drag finger's displacement -> C-stick deflection (positional, full at
-// kDragFull points), with its own dead zone. Sensitivity is read fresh on every move.
+// Drag to aim: the drag finger's movement -> C-stick deflection (velocity, full at
+// kDragFullVel points per second of finger travel), with its own dead zone. Sensitivity is
+// read fresh on every move. A finger that stops moving stops aiming: move events are the
+// only thing refreshing the deflection, and draw() zeroes it once none arrive for ~50 ms.
 void aimDrag(ImVec2 p) {
+    const double t = now();
+    const double dt = t - sDragLastTime;
+    sDragLastTime = t;
+    const ImVec2 d(p.x - sDragLast.x, p.y - sDragLast.y);
+    sDragLast = p;
+    if (dt <= 0.0005) return;  // no time passed: keep the last deflection
     const float sens = ms().dragSensitivity;
-    float x = (p.x - sDragAnchor.x) / kDragFull * 100.0f * sens;
-    float y = -(p.y - sDragAnchor.y) / kDragFull * 100.0f * sens;  // up is positive on the pad
+    float x = float(d.x / dt) / kDragFullVel * 100.0f * sens;
+    float y = float(-d.y / dt) / kDragFullVel * 100.0f * sens;  // up is positive on the pad
     if (ms().dragInvertX) x = -x;
     if (ms().dragInvertY) y = -y;
     const float dead = kDragDead * 100.0f;
@@ -475,7 +484,8 @@ void aimDrag(ImVec2 p) {
 // it is not movable, and it hides with the menu open or while editing. Its centre/radius are
 // set by draw() (the hit test reads the last drawn values).
 // The strip: L ends at x = +325 reference units from the left edge, Menu starts at
-// centre - 108 (START at centre + 28); the gear at centre - 400, diameter 120, clears both.
+// centre - 108 (START at centre + 28), X sits at centre - 270 (left edge centre - 306);
+// the gear at centre - 400, diameter 120, clears all three.
 constexpr ImVec2 kGearOff{-400, -72};  // reference units from the top-centre anchor
 constexpr float kGearSize = 120.0f;    // diameter, reference units
 ImVec2 sGearC{};
@@ -497,29 +507,34 @@ void build() {
     }
     sCtl.clear();
     auto add = [](Control c) { sCtl.push_back(c); };
-    // Left hand
+    // Left hand: the move stick stays bottom-left. The D-pad sits above it, hidden by default
+    // (it does nothing in normal play: it only switches the Game Boy Horror display inside
+    // the GBH screens) and shown again from the layout editor or the iPhone tab.
     add({.kind = Kind::Stick, .name = "Control Stick", .anchor = Anchor::BL, .off = {300, 275}, .size = 140, .accent = kGreyBody});
-    add({.kind = Kind::DPad, .name = "D-pad", .anchor = Anchor::BL, .off = {250, 645}, .size = 200, .accent = kGreyBody});
-    // Right hand: A with B, X and Y around it, C-Stick lower left
-    const ImVec2 a{-300, 310};
-    add({.kind = Kind::Round, .name = "A", .bit = PAD_BUTTON_A, .anchor = Anchor::BR, .off = a, .size = 175, .accent = kGreenA,
+    add({.kind = Kind::DPad, .name = "D-pad", .anchor = Anchor::BL, .off = {250, 645}, .size = 200, .accent = kGreyBody,
+         .hidden = ms().dpadHidden});
+    // Right hand, phone-like: two big buttons on the bottom row, A (action) and R (hold to
+    // vacuum), with smaller B above between them. The drag-to-aim area is the empty centre of
+    // the screen, so holding R with one finger and dragging with another never fight.
+    add({.kind = Kind::Round, .name = "A", .bit = PAD_BUTTON_A, .anchor = Anchor::BR, .off = {-290, 300}, .size = 200, .accent = kGreenA,
          .tinted = true, .text = "A", .face = true});
-    add({.kind = Kind::Round, .name = "B", .bit = PAD_BUTTON_B, .anchor = Anchor::BR, .off = {a.x - 150, a.y - 115}, .size = 105,
+    add({.kind = Kind::Trigger, .name = "R", .bit = PAD_TRIGGER_R, .anchor = Anchor::BR, .off = {-600, 300}, .size = 200, .size2 = 150,
+         .accent = kGreyLight, .text = "R", .rightTrigger = true});
+    add({.kind = Kind::Round, .name = "B", .bit = PAD_BUTTON_B, .anchor = Anchor::BR, .off = {-445, 560}, .size = 130,
          .accent = kRedB, .tinted = true, .text = "B", .face = true});
-    add({.kind = Kind::Kidney, .name = "X", .bit = PAD_BUTTON_X, .anchor = Anchor::BR, .off = a, .size = 145, .size2 = 66,
-         .arcFrom = -38, .arcTo = 48, .accent = kGreyXY, .text = "X", .face = true});
-    add({.kind = Kind::Kidney, .name = "Y", .bit = PAD_BUTTON_Y, .anchor = Anchor::BR, .off = a, .size = 145, .size2 = 66,
-         .arcFrom = 92, .arcTo = 168, .accent = kGreyXY, .text = "Y", .face = true});
     // Drag to aim replaces the on-screen C-Stick (settings: Camera control = Drag).
     if (!ms().dragAim)
-        add({.kind = Kind::Stick, .name = "C-Stick", .anchor = Anchor::BR, .off = {-640, 170}, .size = 88, .accent = kYellowC,
+        add({.kind = Kind::Stick, .name = "C-Stick", .anchor = Anchor::BR, .off = {-880, 320}, .size = 88, .accent = kYellowC,
              .tinted = true, .text = "C", .cStick = true});
-    // Shoulders
-    add({.kind = Kind::Trigger, .name = "L", .bit = PAD_TRIGGER_L, .anchor = Anchor::TL, .off = {200, -95}, .size = 250, .size2 = 104,
+    // Top edge, small and out of the way: L, X, Y, Z, START (plus the gear button for the
+    // editor and the existing menu button).
+    add({.kind = Kind::Trigger, .name = "L", .bit = PAD_TRIGGER_L, .anchor = Anchor::TL, .off = {200, -95}, .size = 170, .size2 = 72,
          .accent = kGreyLight, .text = "L"});
-    add({.kind = Kind::Trigger, .name = "R", .bit = PAD_TRIGGER_R, .anchor = Anchor::TR, .off = {-200, -95}, .size = 250, .size2 = 104,
-         .accent = kGreyLight, .text = "R", .rightTrigger = true});
-    add({.kind = Kind::Pill, .name = "Z", .bit = PAD_TRIGGER_Z, .anchor = Anchor::TR, .off = {-200, -222}, .size = 196, .size2 = 76,
+    add({.kind = Kind::Round, .name = "X", .bit = PAD_BUTTON_X, .anchor = Anchor::TC, .off = {-270, -72}, .size = 72,
+         .accent = kGreyXY, .text = "X"});
+    add({.kind = Kind::Round, .name = "Y", .bit = PAD_BUTTON_Y, .anchor = Anchor::TC, .off = {-170, -72}, .size = 72,
+         .accent = kGreyXY, .text = "Y"});
+    add({.kind = Kind::Pill, .name = "Z", .bit = PAD_TRIGGER_Z, .anchor = Anchor::TR, .off = {-200, -95}, .size = 150, .size2 = 62,
          .accent = kIndigoZ, .tinted = true, .text = "Z"});
     // Middle
     add({.kind = Kind::Round, .name = "START", .bit = PAD_BUTTON_START, .anchor = Anchor::TC, .off = {70, -72}, .size = 84,
@@ -794,6 +809,14 @@ bool begin(SDL_FingerID f, ImVec2 p) {
     // the Menu button is not movable, and a tap on empty space falls through to the mouse
     // (the editor panel's buttons and sliders).
     if (sEditing) {
+        // A tap on the editor panel itself is for ImGui, not for a control: the panel sits
+        // over the lower screen, and without this a tap on the Size slider could grab the
+        // control underneath it and drag it along instead (build 1: controls "teleported"
+        // while resizing).
+        if (sEditorRect.Contains(p)) {
+            mouseDown(f, p);
+            return false;
+        }
         if (sEditFinger == 0) {
             int found = -1;
             for (int pass = 0; pass < 2 && found < 0; pass++)
@@ -801,7 +824,10 @@ bool begin(SDL_FingerID f, ImVec2 p) {
                     const Control& c = sCtl[i];
                     if (c.menu) continue;
                     if ((pass == 0) == (c.kind == Kind::Stick)) continue;
-                    if (hit(c, p, true)) {
+                    // Sticks only count on their drawn circle here: the floating stick's zone
+                    // covers the lower-left screen (and the panel area), so a tap there must
+                    // not grab the stick.
+                    if (hit(c, p, false)) {
                         found = int(i);
                         break;
                     }
@@ -838,6 +864,7 @@ bool begin(SDL_FingerID f, ImVec2 p) {
                 if (c.owned || (pass == 0) == (c.kind == Kind::Stick)) continue;
                 if (menuOpen) continue;  // the menu has its own "Back to game" button
                 if (!sVisible && !c.menu) continue;
+                if (c.hidden) continue;  // the D-pad, hidden by default
                 if (hit(c, p, true)) {
                     found = int(i);
                     break;
@@ -852,7 +879,8 @@ bool begin(SDL_FingerID f, ImVec2 p) {
     // (Not on the disc page: draw() has not run there yet. Not with a controller attached.)
     if (ms().dragAim && !recomp::menu::isOpen() && sDrawnOnce && !sPadConnected && sDragFinger == 0) {
         sDragFinger = f;
-        sDragAnchor = p;
+        sDragLast = p;
+        sDragLastTime = now();
         sCX = sCY = 0;
         return true;
     }
@@ -862,23 +890,15 @@ bool begin(SDL_FingerID f, ImVec2 p) {
 
 bool move(SDL_FingerID f, ImVec2 p) {
     if (std::find(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f) != sIgnoreUntilUp.end()) return true;
-    // Layout editor: move the selected control (A/B/X/Y as a group), live, without a rebuild.
+    // Layout editor: move the selected control, live, without a rebuild. One control at a
+    // time, 1:1 with the finger (the delta is in screen points, converted to reference units).
     if (sEditing && f == sEditFinger && sSelected >= 0) {
         Control& c = sCtl[size_t(sSelected)];
         const float dx = sEditDx0 + (p.x - sEditStart.x) / c.k;
         const float dy = sEditDy0 - (p.y - sEditStart.y) / c.k;  // offsets are y up
-        if (c.face) {
-            for (const char* n : {"A", "B", "X", "Y"}) {
-                sLayout[n].dx = dx;
-                sLayout[n].dy = dy;
-            }
-            for (auto& o : sCtl)
-                if (o.face) reposition(o);
-        } else {
-            sLayout[c.name].dx = dx;
-            sLayout[c.name].dy = dy;
-            reposition(c);
-        }
+        sLayout[c.name].dx = dx;
+        sLayout[c.name].dy = dy;
+        reposition(c);
         return true;
     }
     // Drag to aim.
@@ -1256,9 +1276,12 @@ void drawEditor() {
     ImGui::SetNextWindowSize(ImVec2(w, 0), ImGuiCond_Always);
     if (!ImGui::Begin("Edit controls", nullptr,
                       ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize)) {
+        sEditorRect = ImRect();
         ImGui::End();
         return;
     }
+    // The panel's rectangle, for the hit test in begin(): taps inside it belong to ImGui.
+    sEditorRect = ImRect(ImGui::GetWindowPos(), add(ImGui::GetWindowPos(), ImGui::GetWindowSize()));
     ImGui::Text("Edit controls");
     if (sSelected >= 0 && sSelected < int(sCtl.size())) {
         Control& c = sCtl[size_t(sSelected)];
@@ -1270,6 +1293,16 @@ void drawEditor() {
             resizeControl(c);
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) port::saveSettings();
+        if (std::strcmp(c.name, "D-pad") == 0) {
+            // The D-pad is hidden by default (it does nothing in normal play); the editor
+            // shows it ghosted so it can be picked up, moved, and shown again here.
+            if (ImGui::Button(c.hidden ? "Show D-pad" : "Hide D-pad")) {
+                c.hidden = !c.hidden;
+                port::settings().mobile.dpadHidden = c.hidden;
+                port::saveSettings();
+            }
+            ImGui::SameLine();
+        }
         if (ImGui::Button("Reset")) {
             sEditFinger = 0;
             resetControl(sSelected);
@@ -1326,10 +1359,13 @@ bool scrollFor(const ImRect& region, ImVec2& delta, ImVec2& start) {
 const char* physicalController() { return sPadConnected ? sPadName.c_str() : nullptr; }
 
 bool editing() { return sEditing; }
+void clearSavedLayout() { resetLayout(); }
 void setEditing(bool on) {
     if (on == sEditing) return;
     if (on) {
         releaseAll();  // no button stays pressed while the layout is edited
+        sDragFinger = 0;  // a drag in progress stops aiming too
+        sEditorRect = ImRect();
         if (recomp::menu::isOpen()) recomp::menu::toggle("iPhone");  // the editor is in game, not in the menu
         sEditing = true;
         sSelected = -1;
@@ -1339,6 +1375,7 @@ void setEditing(bool on) {
         sEditing = false;
         sSelected = -1;
         sEditFinger = 0;
+        sEditorRect = ImRect();
         port::saveSettings();
         sessionlog::line("touch", "layout editor closed (saved)");
     }
@@ -1381,14 +1418,15 @@ bool handleEvent(const SDL_Event& ev) {
                 return true;
             }
             for (size_t i = 0; i < sCtl.size() && sVisible; i++)
-                if (!sCtl[i].owned && hit(sCtl[i], p, true) && !recomp::menu::isOpen()) {
+                if (!sCtl[i].owned && !sCtl[i].hidden && hit(sCtl[i], p, true) && !recomp::menu::isOpen()) {
                     controlDown(int(i), kMouseFinger, p);
                     return true;
                 }
             // Drag to aim: the mouse is the drag finger.
             if (ms().dragAim && !recomp::menu::isOpen() && sDrawnOnce && !sPadConnected && sDragFinger == 0) {
                 sDragFinger = kMouseFinger;
-                sDragAnchor = p;
+                sDragLast = p;
+                sDragLastTime = now();
                 sCX = sCY = 0;
                 return true;
             }
@@ -1408,6 +1446,14 @@ void draw() {
     sDrawnOnce = true;  // the game is up (the disc page never draws): drag to aim may start
     pollPhysicalPad();
     updateSafeArea();
+    // Drag to aim: the deflection is only refreshed by move events (aimDrag), so a drag
+    // finger that stopped moving must stop aiming — otherwise the game keeps turning Luigi
+    // (a held C-stick deflection is continuous rotation). Same when Drag was turned off or
+    // a controller connected mid-drag: return the C-stick to neutral.
+    if (sDragFinger != 0 && (!ms().dragAim || sPadConnected || now() - sDragLastTime > 0.05)) {
+        sDragFinger = 0;
+        sCX = sCY = 0;
+    }
     const bool show = ms().touchControls && !sPadConnected;
     if (show != sVisible) {
         sVisible = show;
@@ -1423,12 +1469,13 @@ void draw() {
     const float dt = ImGui::GetIO().DeltaTime;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     for (auto& c : sCtl) {
-        if (c.kind == Kind::DPad) dpadRepeat(c);
+        if (c.kind == Kind::DPad && !c.hidden) dpadRepeat(c);
         c.anim = c.pressed ? std::min(1.0f, c.anim + dt * 18.0f) : std::max(0.0f, c.anim - dt * 9.0f);
         if (c.ripple >= 0.0f) c.ripple = c.ripple + dt > kRippleSeconds ? -1.0f : c.ripple + dt;
         if (menuOpen) continue;  // hidden under the menu (its "Back to game" button closes it)
         if (!sVisible && !(c.menu && menuButtonOnly()) && !sEditing) continue;  // the editor shows the controls to move them
-        const float alpha = c.menu && !sVisible ? std::max(a, 0.85f) : a;
+        if (c.hidden && !sEditing) continue;  // the D-pad, hidden by default (the editor shows it ghosted)
+        const float alpha = c.hidden ? a * 0.35f : (c.menu && !sVisible ? std::max(a, 0.85f) : a);
         switch (c.kind) {
         case Kind::Round: paintRound(dl, c, alpha); break;
         case Kind::Kidney: paintKidney(dl, c, alpha); break;

@@ -291,6 +291,17 @@ void beforeAurora() {
         sessionlog::line("settings", "camera control: drag-to-aim is now the default (drag_aim %s)",
                          s.mobile.dragAim ? "on" : "off (kept the player's choice)");
     }
+    if (s.mobile.version < 3) {
+        // Build 3: the phone-like default layout (D-pad hidden, big A and R on the right,
+        // X/Y/Z/L/Start small on the top edge). A layout saved by an earlier build was made
+        // against the old GameCube positions, and the build-1 editor could teleport controls
+        // while resizing, so drop it and start from the new default; the player can move
+        // things again in the editor.
+        touch::clearSavedLayout();
+        s.mobile.version = 3;
+        port::saveSettings();
+        sessionlog::line("settings", "touch layout reset to the new phone-like default (build 3)");
+    }
     // Metal presents with the display's refresh: VSync is always on on a phone.
     s.video.vsync = true;
     s.video.fullscreen = true;
@@ -608,16 +619,26 @@ bool drawSettingsTab() {
     }
     if (m.dragAim) {
         any |= recomp::menu::SliderFloat("Drag sensitivity", &m.dragSensitivity, 0.25f, 3.0f, "%.2fx");
-        recomp::menu::ItemTooltip("How far a drag aims: 1.00x is full deflection at about 120 points of drag. Higher is faster.");
+        recomp::menu::ItemTooltip("How fast a drag aims: 1.00x is full deflection at about 600 points per second of finger travel. Higher is faster. The aim only moves while the finger moves.");
         any |= recomp::menu::Checkbox("Invert drag X", &m.dragInvertX);
         recomp::menu::ItemTooltip("Drag left aims left, or right when inverted.");
         any |= recomp::menu::Checkbox("Invert drag Y", &m.dragInvertY);
         recomp::menu::ItemTooltip("Drag up aims up, or down when inverted.");
     }
+    {
+        // The D-pad does nothing in normal play (it only switches the Game Boy Horror display
+        // inside the GBH screens), so it is hidden by default; this shows it again.
+        bool showDpad = !m.dpadHidden;
+        if (recomp::menu::Checkbox("D-pad", &showDpad)) {
+            m.dpadHidden = !showDpad;
+            any = true;
+        }
+        recomp::menu::ItemTooltip("The D-pad is hidden by default: it does nothing in normal play. Turn it on to show it again (it can also be shown from the layout editor).");
+    }
     if (recomp::menu::Button("Edit controls")) {
         touch::setEditing(true);
     }
-    recomp::menu::ItemTooltip("Move and resize the touch controls: tap a control to select it, drag to move it, use the Size slider. Done saves. "
+    recomp::menu::ItemTooltip("Move and resize the touch controls: tap a control to select it, drag to move it, use the Size slider, hide or show the D-pad. Done saves. "
                               "The gear button at the top of the screen opens this too.");
     any |= recomp::menu::Checkbox("Vibration", &m.haptics);
     recomp::menu::ItemTooltip("Taps on the touch controls, and the game's rumble while you play with them.");
