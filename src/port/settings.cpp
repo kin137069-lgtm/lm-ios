@@ -84,6 +84,10 @@ std::vector<Field> fields() {
         num("mobile", "touch_size", sSettings.mobile.touchSize),
         flag("mobile", "floating_stick", sSettings.mobile.floatingStick),
         flag("mobile", "haptics", sSettings.mobile.haptics),
+        flag("mobile", "drag_aim", sSettings.mobile.dragAim),
+        num("mobile", "drag_sensitivity", sSettings.mobile.dragSensitivity),
+        flag("mobile", "drag_invert_x", sSettings.mobile.dragInvertX),
+        flag("mobile", "drag_invert_y", sSettings.mobile.dragInvertY),
         num("video", "target_fps", v.targetFps),
         flag("video", "unlimited_fps", v.unlimitedFps),
         flag("video", "match_display_refresh", v.matchDisplay),
@@ -336,6 +340,7 @@ void sanitize() {
     clampTo(m.uiSize, 0, 2);
     clampTo(m.touchOpacity, 20, 100);
     clampTo(m.touchSize, 70, 150);
+    clampTo(m.dragSensitivity, 0.25f, 3.0f);
     clampTo(v.targetFps, kMinFps, kMaxFps);
     clampEnum(v.aspect, AspectMode::Ultra32x9, AspectMode::Auto);
     clampTo(v.resolutionScale, 0, 8);

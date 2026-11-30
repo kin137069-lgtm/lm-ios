@@ -12,6 +12,11 @@
 // Press timing: a tap is seen by at least one PADRead even if the finger lifts before the game
 // reads the pad (pulse bits). The D-pad sends one press per new direction, then, after 0.4 s of
 // holding, repeat presses every 0.15 s (menus step once per tap, never twice).
+//
+// Layout editor (F1 > iPhone > "Edit controls"): tap a control to select it, drag to move it
+// (A/B/X/Y move as a group), a Size slider resizes it 0.5x-2.0x; saved in settings.ini
+// [mobile.touch]. Drag to aim (Camera control = Drag) hides the on-screen C-Stick: a drag on
+// empty screen aims the flashlight / Poltergust instead (this game has no moving camera).
 #include "mobile/touch_pad.h"
 
 #include "mobile/mobile.h"
@@ -32,9 +37,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <ostream>
 #include <string>
 #include <vector>
 
@@ -302,6 +309,7 @@ struct Control {
     // Layout (screen units, ImGui).
     ImVec2 c{};
     float r = 0, w = 0, h = 0, k = 1;
+    float baseSize = 0, baseSize2 = 0;  // size/size2 before the layout editor's scale (build())
     ImVec2 home{};  // stick: fixed centre (floating sticks return here)
     // State.
     SDL_FingerID finger = 0;
@@ -334,6 +342,51 @@ ImVec2 sMouseStart{}, sMouseLast{};
 bool sMouseScrolling = false;
 std::map<SDL_FingerID, int> sOwner;  // finger -> control index
 std::vector<SDL_FingerID> sIgnoreUntilUp;  // fingers whose control moved under them (layout rebuilt)
+bool sLastDragAim = false;
+
+// ---- Layout editor ---------------------------------------------------------------
+// Per-control layout overrides (the editor; settings.ini [mobile.touch], one line per control:
+// "<name>=<dx> <dy> <scale>"): offsets in reference units (x right, y up from the default
+// position) and a size multiplier (1 = default). A/B/X/Y move as a group (their beans are drawn
+// around A's centre), so they share one offset.
+struct LayoutOverride { float dx = 0, dy = 0, scale = 1; };
+std::map<std::string, LayoutOverride> sLayout;
+bool sEditing = false;        // the layout editor is open (in game, menu closed)
+int sSelected = -1;           // index into sCtl, or -1
+SDL_FingerID sEditFinger = 0; // finger dragging the selected control (0 = none)
+ImVec2 sEditStart{};          // where the edit drag started (screen units)
+float sEditDx0 = 0, sEditDy0 = 0;  // the dragged group's offset when the drag started
+
+// ---- Drag to aim -------------------------------------------------------------------
+// Drag on empty screen aims the flashlight / Poltergust (the C-Stick's job). Positional:
+// displacement -> deflection, full at kDragFull points, with a dead zone. There is no camera
+// to control in this game (fixed per room).
+SDL_FingerID sDragFinger = 0;  // finger aiming by drag (0 = none)
+ImVec2 sDragAnchor{};          // where the drag started (screen units)
+constexpr float kDragFull = 120.0f;  // drag (points) for full C-stick deflection
+constexpr float kDragDead = 0.05f;   // dead zone, fraction of full deflection
+bool sDrawnOnce = false;       // draw() has run: the game is up (not the disc page)
+
+void resetLayout() { sLayout.clear(); }
+void loadLayoutKey(const std::string& section, const std::string& key, const std::string& value) {
+    if (section != "mobile.touch") return;
+    float dx = 0, dy = 0, sc = 1;
+    if (std::sscanf(value.c_str(), "%f %f %f", &dx, &dy, &sc) != 3) return;
+    sLayout[key] = LayoutOverride{dx, dy, std::clamp(sc, 0.5f, 2.0f)};
+}
+void saveLayout(std::ostream& out) {
+    if (sLayout.empty()) return;
+    out << "[mobile.touch]\n";
+    for (const auto& [name, o] : sLayout) {
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "%s=%.1f %.1f %.2f\n", name.c_str(), o.dx, o.dy, o.scale);
+        out << buf;
+    }
+}
+const bool sLayoutRegistered = [] {
+    port::addSettingsExtension({&resetLayout, &loadLayoutKey, &saveLayout});
+    return true;
+}();
 
 const port::MobileSettings& ms() { return port::settings().mobile; }
 
@@ -347,6 +400,72 @@ ImVec2 place(Anchor a, ImVec2 off, float k) {
     case Anchor::TC: return ImVec2(x0 + w * 0.5f + off.x * k, y0 - off.y * k);
     }
     return ImVec2(x0, y0);
+}
+
+// Radius / width / height from the (possibly editor-scaled) size, in screen units.
+void applySize(Control& c) {
+    switch (c.kind) {
+    case Kind::Round:
+    case Kind::DPad: c.r = c.size * 0.5f * c.k; break;
+    case Kind::Stick:
+    case Kind::Kidney: c.r = c.size * c.k; break;
+    case Kind::Trigger:
+    case Kind::Pill:
+        c.w = c.size * c.k;
+        c.h = c.size2 * c.k;
+        break;
+    }
+}
+
+// Centre from the anchor + the layout editor's offset (no rebuild: the finger is not on a control).
+void reposition(Control& c) {
+    c.c = place(c.anchor, c.off, c.k);
+    const auto it = sLayout.find(c.name);
+    if (it != sLayout.end()) {
+        c.c.x += it->second.dx * c.k;
+        c.c.y -= it->second.dy * c.k;
+    }
+    c.home = c.c;
+}
+
+// The editor's Size slider: rescale one control live from its literal size.
+void resizeControl(Control& c) {
+    const auto it = sLayout.find(c.name);
+    const float sc = it == sLayout.end() ? 1.0f : it->second.scale;
+    c.size = c.baseSize * sc;
+    c.size2 = c.baseSize2 * sc;
+    applySize(c);
+}
+
+// The editor's Reset: one control back to its default place and size (A/B/X/Y as a group).
+void resetControl(int idx) {
+    Control& c = sCtl[size_t(idx)];
+    if (c.face) {
+        for (const char* n : {"A", "B", "X", "Y"}) sLayout.erase(n);
+        for (auto& o : sCtl)
+            if (o.face) {
+                reposition(o);
+                resizeControl(o);
+            }
+    } else {
+        sLayout.erase(c.name);
+        reposition(c);
+        resizeControl(c);
+    }
+}
+
+// Drag to aim: the drag finger's displacement -> C-stick deflection (positional, full at
+// kDragFull points), with its own dead zone. Sensitivity is read fresh on every move.
+void aimDrag(ImVec2 p) {
+    const float sens = ms().dragSensitivity;
+    float x = (p.x - sDragAnchor.x) / kDragFull * 100.0f * sens;
+    float y = -(p.y - sDragAnchor.y) / kDragFull * 100.0f * sens;  // up is positive on the pad
+    if (ms().dragInvertX) x = -x;
+    if (ms().dragInvertY) y = -y;
+    const float dead = kDragDead * 100.0f;
+    auto deadzone = [&](float v) { return std::fabs(v) < dead ? 0.0f : std::clamp(v, -100.0f, 100.0f); };
+    sCX.store(int(std::lround(deadzone(x))));
+    sCY.store(int(std::lround(deadzone(y))));
 }
 
 void build() {
@@ -372,8 +491,10 @@ void build() {
          .arcFrom = -38, .arcTo = 48, .accent = kGreyXY, .text = "X", .face = true});
     add({.kind = Kind::Kidney, .name = "Y", .bit = PAD_BUTTON_Y, .anchor = Anchor::BR, .off = a, .size = 145, .size2 = 66,
          .arcFrom = 92, .arcTo = 168, .accent = kGreyXY, .text = "Y", .face = true});
-    add({.kind = Kind::Stick, .name = "C-Stick", .anchor = Anchor::BR, .off = {-640, 170}, .size = 88, .accent = kYellowC,
-         .tinted = true, .text = "C", .cStick = true});
+    // Drag to aim replaces the on-screen C-Stick (settings: Camera control = Drag).
+    if (!ms().dragAim)
+        add({.kind = Kind::Stick, .name = "C-Stick", .anchor = Anchor::BR, .off = {-640, 170}, .size = 88, .accent = kYellowC,
+             .tinted = true, .text = "C", .cStick = true});
     // Shoulders
     add({.kind = Kind::Trigger, .name = "L", .bit = PAD_TRIGGER_L, .anchor = Anchor::TL, .off = {200, -95}, .size = 250, .size2 = 104,
          .accent = kGreyLight, .text = "L"});
@@ -389,24 +510,22 @@ void build() {
     const float k = sSafe.w / kRefHeight * float(ms().touchSize) / 100.0f;
     for (auto& c : sCtl) {
         c.k = k;
-        c.c = place(c.anchor, c.off, k);
-        c.home = c.c;
-        switch (c.kind) {
-        case Kind::Round:
-        case Kind::DPad: c.r = c.size * 0.5f * k; break;
-        case Kind::Stick:
-        case Kind::Kidney: c.r = c.size * k; break;
-        case Kind::Trigger:
-        case Kind::Pill:
-            c.w = c.size * k;
-            c.h = c.size2 * k;
-            break;
+        c.baseSize = c.size;
+        c.baseSize2 = c.size2;
+        // Layout editor overrides: offset in reference units (x right, y up), size multiplier.
+        const auto it = sLayout.find(c.name);
+        if (it != sLayout.end()) {
+            c.size *= it->second.scale;
+            c.size2 *= it->second.scale;
         }
+        reposition(c);
+        applySize(c);
     }
     // Floating Control Stick zone: the lower-left 40% x 58% of the safe area (invisible).
     sZone = ImVec4(sSafe.x, sSafe.y + sSafe.w * 0.42f, sSafe.z * 0.40f, sSafe.w * 0.58f);
     sLastScale = float(ms().touchSize);
     sLastFloating = ms().floatingStick;
+    sLastDragAim = ms().dragAim;
     sessionlog::line("touch", "layout built: safe area %.0f,%.0f %.0fx%.0f, scale %.3f (Touch Size %d%%), Control Stick %s",
                      sSafe.x, sSafe.y, sSafe.z, sSafe.w, k, ms().touchSize, ms().floatingStick ? "floating" : "fixed");
 }
@@ -416,7 +535,8 @@ void updateSafeArea() {
     float l = 0, t = 0, r = 0, b = 0;
     safeAreaInsets(l, t, r, b);
     sSafe = ImVec4(l, t, std::max(disp.x - l - r, 1.0f), std::max(disp.y - t - b, 1.0f));
-    if (sSafe.z != sLastW || sSafe.w != sLastH || float(ms().touchSize) != sLastScale || ms().floatingStick != sLastFloating) {
+    if (sSafe.z != sLastW || sSafe.w != sLastH || float(ms().touchSize) != sLastScale || ms().floatingStick != sLastFloating ||
+        ms().dragAim != sLastDragAim) {
         sLastW = sSafe.z;
         sLastH = sSafe.w;
         build();
@@ -651,6 +771,37 @@ bool menuButtonOnly() { return !sVisible && !sPadConnected; }
 
 bool begin(SDL_FingerID f, ImVec2 p) {
     sIgnoreUntilUp.erase(std::remove(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f), sIgnoreUntilUp.end());
+    // Layout editor: tap a control to select it, drag to move it. One edit drag at a time;
+    // the Menu button is not movable, and a tap on empty space falls through to the mouse
+    // (the editor panel's buttons and sliders).
+    if (sEditing) {
+        if (sEditFinger == 0) {
+            int found = -1;
+            for (int pass = 0; pass < 2 && found < 0; pass++)
+                for (size_t i = 0; i < sCtl.size(); i++) {
+                    const Control& c = sCtl[i];
+                    if (c.menu) continue;
+                    if ((pass == 0) == (c.kind == Kind::Stick)) continue;
+                    if (hit(c, p, true)) {
+                        found = int(i);
+                        break;
+                    }
+                }
+            if (found >= 0) {
+                sSelected = found;
+                sEditFinger = f;
+                sEditStart = p;
+                const auto it = sLayout.find(sCtl[size_t(found)].name);
+                sEditDx0 = it == sLayout.end() ? 0.0f : it->second.dx;
+                sEditDy0 = it == sLayout.end() ? 0.0f : it->second.dy;
+                haptic();
+                sessionlog::line("touch", "editor: %s selected", sCtl[size_t(found)].name);
+                return true;
+            }
+        }
+        mouseDown(f, p);
+        return false;
+    }
     if (sVisible || menuButtonOnly()) {
         const bool menuOpen = recomp::menu::isOpen();
         int found = -1;
@@ -671,12 +822,44 @@ bool begin(SDL_FingerID f, ImVec2 p) {
             return true;
         }
     }
+    // Drag to aim: a drag on empty screen, in game with the menu closed, aims the flashlight.
+    // (Not on the disc page: draw() has not run there yet. Not with a controller attached.)
+    if (ms().dragAim && !recomp::menu::isOpen() && sDrawnOnce && !sPadConnected && sDragFinger == 0) {
+        sDragFinger = f;
+        sDragAnchor = p;
+        sCX = sCY = 0;
+        return true;
+    }
     mouseDown(f, p);
     return false;
 }
 
 bool move(SDL_FingerID f, ImVec2 p) {
     if (std::find(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f) != sIgnoreUntilUp.end()) return true;
+    // Layout editor: move the selected control (A/B/X/Y as a group), live, without a rebuild.
+    if (sEditing && f == sEditFinger && sSelected >= 0) {
+        Control& c = sCtl[size_t(sSelected)];
+        const float dx = sEditDx0 + (p.x - sEditStart.x) / c.k;
+        const float dy = sEditDy0 - (p.y - sEditStart.y) / c.k;  // offsets are y up
+        if (c.face) {
+            for (const char* n : {"A", "B", "X", "Y"}) {
+                sLayout[n].dx = dx;
+                sLayout[n].dy = dy;
+            }
+            for (auto& o : sCtl)
+                if (o.face) reposition(o);
+        } else {
+            sLayout[c.name].dx = dx;
+            sLayout[c.name].dy = dy;
+            reposition(c);
+        }
+        return true;
+    }
+    // Drag to aim.
+    if (f == sDragFinger && sDragFinger != 0) {
+        aimDrag(p);
+        return true;
+    }
     const auto it = sOwner.find(f);
     if (it == sOwner.end()) {
         if (sMouseDown && sMouseFinger == f) mouseMove(p);
@@ -709,6 +892,18 @@ bool move(SDL_FingerID f, ImVec2 p) {
 bool end(SDL_FingerID f) {
     const bool ignored = std::find(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f) != sIgnoreUntilUp.end();
     sIgnoreUntilUp.erase(std::remove(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f), sIgnoreUntilUp.end());
+    // Layout editor: the moved position is saved when the drag ends.
+    if (sEditing && f == sEditFinger) {
+        sEditFinger = 0;
+        port::saveSettings();
+        return true;
+    }
+    // Drag to aim: release the C-stick.
+    if (f == sDragFinger && sDragFinger != 0) {
+        sDragFinger = 0;
+        sCX = sCY = 0;
+        return true;
+    }
     const auto it = sOwner.find(f);
     if (it == sOwner.end()) {
         if (sMouseDown && sMouseFinger == f) mouseUp();
@@ -1005,6 +1200,56 @@ void pollPhysicalPad() {
     }
 }
 
+// Layout editor panel (draw(): in game, menu closed): the selected control's size, Reset, Done.
+void drawEditor() {
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    const float w = std::min(disp.x * 0.86f, 460.0f * recomp::ui::scale());
+    ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y - 16.0f * recomp::ui::scale()), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowSize(ImVec2(w, 0), ImGuiCond_Always);
+    if (!ImGui::Begin("Edit controls", nullptr,
+                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::End();
+        return;
+    }
+    ImGui::Text("Edit controls");
+    if (sSelected >= 0 && sSelected < int(sCtl.size())) {
+        Control& c = sCtl[size_t(sSelected)];
+        ImGui::Text("%s", c.name);
+        const auto it = sLayout.find(c.name);
+        float sc = it == sLayout.end() ? 1.0f : it->second.scale;
+        if (ImGui::SliderFloat("Size", &sc, 0.5f, 2.0f, "%.2fx")) {
+            sLayout[c.name].scale = sc;
+            resizeControl(c);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) port::saveSettings();
+        if (ImGui::Button("Reset")) {
+            sEditFinger = 0;
+            resetControl(sSelected);
+            port::saveSettings();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reset all")) {
+            sEditFinger = 0;
+            sLayout.clear();
+            build();
+            port::saveSettings();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Done")) setEditing(false);
+    } else {
+        ImGui::Text("Tap a control to move or resize it");
+        if (ImGui::Button("Done")) setEditing(false);
+    }
+    ImGui::End();
+    // Selection highlight, over the controls.
+    if (sSelected >= 0 && sSelected < int(sCtl.size())) {
+        const Control& c = sCtl[size_t(sSelected)];
+        ImDrawList* dl = ImGui::GetForegroundDrawList();
+        const float r = std::max(c.r, std::max(c.w, c.h) * 0.5f) * 1.15f + 6.0f;
+        dl->AddCircle(c.c, r, IM_COL32(255, 255, 255, 220), 48, 3.0f);
+    }
+}
+
 }  // namespace
 
 bool visible() { return sVisible; }
@@ -1031,6 +1276,25 @@ bool scrollFor(const ImRect& region, ImVec2& delta, ImVec2& start) {
     return true;
 }
 const char* physicalController() { return sPadConnected ? sPadName.c_str() : nullptr; }
+
+bool editing() { return sEditing; }
+void setEditing(bool on) {
+    if (on == sEditing) return;
+    if (on) {
+        releaseAll();  // no button stays pressed while the layout is edited
+        if (recomp::menu::isOpen()) recomp::menu::toggle("iPhone");  // the editor is in game, not in the menu
+        sEditing = true;
+        sSelected = -1;
+        sEditFinger = 0;
+        sessionlog::line("touch", "layout editor opened");
+    } else {
+        sEditing = false;
+        sSelected = -1;
+        sEditFinger = 0;
+        port::saveSettings();
+        sessionlog::line("touch", "layout editor closed (saved)");
+    }
+}
 
 void releaseAll() {
     for (const auto& [f, idx] : sOwner) {
@@ -1063,14 +1327,25 @@ bool handleEvent(const SDL_Event& ev) {
     if (!native::isIOS()) {
         if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
             const ImVec2 p(ev.button.x, ev.button.y);
+            if (sEditing) return begin(kMouseFinger, p);  // the editor: select and drag a control
             for (size_t i = 0; i < sCtl.size() && sVisible; i++)
                 if (!sCtl[i].owned && hit(sCtl[i], p, true) && !recomp::menu::isOpen()) {
                     controlDown(int(i), kMouseFinger, p);
                     return true;
                 }
-        } else if (ev.type == SDL_EVENT_MOUSE_MOTION && sOwner.count(kMouseFinger)) {
+            // Drag to aim: the mouse is the drag finger.
+            if (ms().dragAim && !recomp::menu::isOpen() && sDrawnOnce && !sPadConnected && sDragFinger == 0) {
+                sDragFinger = kMouseFinger;
+                sDragAnchor = p;
+                sCX = sCY = 0;
+                return true;
+            }
+        } else if (ev.type == SDL_EVENT_MOUSE_MOTION &&
+                   (sOwner.count(kMouseFinger) || sDragFinger == kMouseFinger || sEditFinger == kMouseFinger)) {
             return move(kMouseFinger, ImVec2(ev.motion.x, ev.motion.y));
-        } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT && sOwner.count(kMouseFinger)) {
+        } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT &&
+                   (sOwner.count(kMouseFinger) || sDragFinger == kMouseFinger || sEditFinger == kMouseFinger ||
+                    (sMouseDown && sMouseFinger == kMouseFinger))) {
             return end(kMouseFinger);
         }
     }
@@ -1078,6 +1353,7 @@ bool handleEvent(const SDL_Event& ev) {
 }
 
 void draw() {
+    sDrawnOnce = true;  // the game is up (the disc page never draws): drag to aim may start
     pollPhysicalPad();
     updateSafeArea();
     const bool show = ms().touchControls && !sPadConnected;
@@ -1087,7 +1363,9 @@ void draw() {
         sessionlog::line("touch", "touch controls %s", show ? "shown" : sPadConnected ? "hidden (controller)" : "hidden (switched off)");
     }
     const bool menuOpen = recomp::menu::isOpen();
-    sFeeding = sVisible && !menuOpen;
+    // Drag to aim feeds the game even with the touch controls switched off (the drag is the
+    // C-stick then); never while editing (the editor's drags move controls, not the game).
+    sFeeding = (sVisible || (ms().dragAim && !sPadConnected)) && !menuOpen && !sEditing;
     // Touch controls switched off and no controller: the menu button stays (menuButtonOnly).
     const float a = std::clamp(float(ms().touchOpacity) / 100.0f, 0.1f, 1.0f);
     const float dt = ImGui::GetIO().DeltaTime;
@@ -1097,7 +1375,7 @@ void draw() {
         c.anim = c.pressed ? std::min(1.0f, c.anim + dt * 18.0f) : std::max(0.0f, c.anim - dt * 9.0f);
         if (c.ripple >= 0.0f) c.ripple = c.ripple + dt > kRippleSeconds ? -1.0f : c.ripple + dt;
         if (menuOpen) continue;  // hidden under the menu (its "Back to game" button closes it)
-        if (!sVisible && !(c.menu && menuButtonOnly())) continue;
+        if (!sVisible && !(c.menu && menuButtonOnly()) && !sEditing) continue;  // the editor shows the controls to move them
         const float alpha = c.menu && !sVisible ? std::max(a, 0.85f) : a;
         switch (c.kind) {
         case Kind::Round: paintRound(dl, c, alpha); break;
@@ -1108,6 +1386,7 @@ void draw() {
         case Kind::Stick: paintStick(dl, c, alpha); break;
         }
     }
+    if (sEditing) drawEditor();
 }
 
 void applyPad(PADStatus* st) {

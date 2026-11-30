@@ -22,6 +22,10 @@ const char* physicalController();       // name of a connected controller, or nu
 // began. False: nothing to scroll there.
 bool scrollFor(const ImRect& region, ImVec2& delta, ImVec2& start);
 
+// Layout editor (the "Edit controls" row in F1 > iPhone): move / resize the controls.
+bool editing();
+void setEditing(bool on);
+
 // Guest thread (PADRead).
 void applyPad(PADStatus* status);
 bool feeding();  // the game reads the touch controller on port 1 right now

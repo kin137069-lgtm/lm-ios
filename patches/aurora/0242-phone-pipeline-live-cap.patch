@@ -1,0 +1,200 @@
+diff --git a/include/aurora/pipeline_cache.h b/include/aurora/pipeline_cache.h
+--- a/include/aurora/pipeline_cache.h
++++ b/include/aurora/pipeline_cache.h
+@@ -33,6 +33,9 @@ typedef struct AuroraPipelineStats {
+   uint32_t droppedDraws;    // draws skipped: pipeline creation failed, or not ready with waiting disabled
+   uint32_t rebuildPending;  // 0217: pipelines the last rebuilds of the known set (startup, settings
+                             // or render target changes) queued that are not built yet
++  uint32_t livePipelines;   // 0242: compiled pipelines held in RAM right now
++  uint32_t evicted;         // 0242: pipelines evicted by the live cap (rebuilt from the disk
++                            // blob cache when a draw needs them again)
+   // 0226: the Dawn blob cache (dawn_cache.db) this session: entries read, lookups that missed
+   // (Dawn compiled), entries written, time spent in lookups / stores (lock waits included), and
+   // whether the database could not be used at all.
+@@ -85,12 +88,18 @@ void aurora_pipeline_cache_set_wait(bool enabled);
+ /** Worker threads compiling pipelines (default: half the hardware threads, 1..8). Takes effect
+  *  at initialization; call before aurora_initialize. */
+ void aurora_pipeline_cache_set_threads(uint32_t threads);
+ /** 0241: background precaching of the known pipeline set (default true). False turns it off:
+  *  the known set is never rebuilt, so pipelines are created only when a draw needs them
+  *  (demandCreated). The phone build runs with it off: ~3,000 live pipelines do not fit in
+  *  4 GB of RAM. The shipped list still seeds the known set, so turning it back on rebuilds
+  *  the full set. Takes effect on the next rebuild check; call before the first frame. */
+ void aurora_pipeline_cache_set_precache(bool enabled);
++/** 0242: caps the number of compiled pipelines held in RAM (0 = unlimited, the default).
++ *  When the cap is exceeded the least-recently-drawn pipeline is evicted; a draw that needs
++ *  it again rebuilds it from Dawn's disk blob cache (a warm rebuild is ~2 ms). The phone
++ *  build caps the live set at ~1,000 (~1.4 GB) so the game fits in 4 GB of RAM. Takes effect
++ *  on the next pipeline insertion; call before the first frame. */
++void aurora_pipeline_cache_set_live_limit(uint32_t maxLive);
+ /** 0227: true lets all hardware threads but one create pipelines (default count otherwise), e.g.
+  *  while the application waits for a batch that loads from the shader cache (CPU bound, nothing
+  *  else running). The stats' workerThreads is the number currently taking work. */
+diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
+--- a/lib/gfx/pipeline_cache.cpp
++++ b/lib/gfx/pipeline_cache.cpp
+@@ -213,6 +213,13 @@ static std::condition_variable g_pipelineQueueCv;
+ static std::condition_variable g_pipelineReadyCv;
+ static absl::flat_hash_map<PipelineRef, CompiledPipeline> g_pipelines;
+ static absl::flat_hash_map<HashType, KnownPipeline> g_knownPipelines;
++// 0242: the last frame each live pipeline was drawn (under g_pipelineMutex), and the cap on
++// live pipelines (0 = unlimited). A compiled pipeline is ~1.4 MB in RAM; the phone build caps
++// the live set at ~1,000 so the game fits in 4 GB. Evicted pipelines rebuild from Dawn's disk
++// blob cache when a draw needs them again.
++static absl::flat_hash_map<PipelineRef, uint64_t> g_lastUsed; // under g_pipelineMutex
++static std::atomic<uint32_t> g_liveLimit{0};
++static std::atomic<uint32_t> g_evicted{0};
+ static std::optional<uint64_t> g_pipelineLayoutKey;
+ static std::deque<PendingPipeline> g_pipelineQueue;
+ static std::deque<PendingPipeline> g_backgroundPipelineQueue;
+@@ -596,6 +603,53 @@ static bool remember_pipeline_config(ShaderType type, const Config& config, uint
+ 
+ static CompiledPipeline create_pending(PendingPipeline& pending);
+ 
++// 0242: marks a pipeline as drawn this frame (call with g_pipelineMutex held, on every hit
++// and every insertion, so a pipeline created for a draw counts as used by it).
++static void note_pipeline_used(PipelineRef ref) {
++  g_lastUsed[ref] = current_frame();
++}
++
++// 0242: evicts least-recently-drawn compiled pipelines until the live set is at the cap.
++// Call with g_pipelineMutex held, after inserting a pipeline. A pipeline drawn or created
++// this frame is only evicted if every live pipeline is from this frame; a pipeline with no
++// record (created before the limit was set) counts as never drawn, so it goes first. Safe:
++// draws hold their own copy of a CompiledPipeline (get_pipeline copies it by value, and the
++// wgpu handles inside are ref-counted), and an evicted pipeline rebuilds from Dawn's disk
++// blob cache when a draw needs it again.
++static void maybe_evict_pipelines() {
++  const uint32_t limit = g_liveLimit.load(std::memory_order_relaxed);
++  if (limit == 0) {
++    return;
++  }
++  const uint64_t frame = current_frame();
++  while (g_pipelines.size() > limit) {
++    PipelineRef victim{};
++    uint64_t victimFrame = std::numeric_limits<uint64_t>::max();
++    bool found = false;
++    for (int pass = 0; pass < 2 && !found; ++pass) {
++      for (const auto& [ref, pipe] : g_pipelines) {
++        (void)pipe;
++        const auto it = g_lastUsed.find(ref);
++        const uint64_t used = it == g_lastUsed.end() ? 0 : it->second;
++        if (pass == 0 && used == frame) {
++          continue; // never evict a pipeline drawn or created this frame if an older one exists
++        }
++        if (used < victimFrame) {
++          victimFrame = used;
++          victim = ref;
++          found = true;
++        }
++      }
++    }
++    if (!found) {
++      return;
++    }
++    g_pipelines.erase(victim);
++    g_lastUsed.erase(victim);
++    ++g_evicted;
++  }
++}
++
+ // 0217: what a MISS log line says about the pipeline (set by resolve_pipeline on this thread).
+ static thread_local const gx::PipelineConfig* tl_missConfig = nullptr;
+ static thread_local const RenderTargetLayout* tl_missLayout = nullptr;
+@@ -632,6 +686,7 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
+     std::scoped_lock guard{g_pipelineMutex};
+     auto pipelineIt = g_pipelines.find(runtimeKey);
+     if (pipelineIt != g_pipelines.end()) {
++      note_pipeline_used(runtimeKey); // 0242
+       pipelineReady = true;
+     } else if (g_pendingPipelines.contains(runtimeKey)) {
+       if (blocking && !g_hasPipelineThread) {
+@@ -640,6 +695,8 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
+           auto result = create_pending(*pending);
+           pipelineCount = result.pipeline_count();
+           g_pipelines.try_emplace(runtimeKey, std::move(result));
++          note_pipeline_used(runtimeKey); // 0242
++          maybe_evict_pipelines();        // 0242
+           pipelineReady = true;
+           g_pipelinesPerFrame += std::max(1u, pipelineCount);
+           createdPipeline = true;
+@@ -661,6 +718,8 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
+       auto result = cb();
+       pipelineCount = result.pipeline_count();
+       g_pipelines.try_emplace(runtimeKey, std::move(result));
++      note_pipeline_used(runtimeKey); // 0242
++      maybe_evict_pipelines();        // 0242
+       pipelineReady = true;
+       g_pipelinesPerFrame += std::max(1u, pipelineCount);
+       createdPipeline = true;
+@@ -1732,6 +1791,8 @@ static void pipeline_worker(uint32_t index) {
+     {
+       std::lock_guard lock{g_pipelineMutex};
+       g_pipelines.try_emplace(pending.hash, std::move(result));
++      note_pipeline_used(pending.hash); // 0242
++      maybe_evict_pipelines();          // 0242
+       g_pendingPipelines.erase(pending.hash);
+     }
+     if (!g_hasPipelineThread) {
+@@ -1761,6 +1822,8 @@ static bool wait_for_pending_pipeline(PipelineRef ref, CompiledPipeline& out) {
+     const auto pipelineCount = result.pipeline_count();
+     lock.lock();
+     g_pipelines.try_emplace(ref, std::move(result));
++    note_pipeline_used(ref); // 0242
++    maybe_evict_pipelines(); // 0242
+     lock.unlock();
+     notify_pipeline_ready(true, pipelineCount);
+     lock.lock();
+@@ -1783,6 +1846,7 @@ static bool wait_for_pending_pipeline(PipelineRef ref, CompiledPipeline& out) {
+   const bool ok = it != g_pipelines.end() && it->second.main;
+   if (ok) {
+     out = it->second;
++    note_pipeline_used(ref); // 0242
+   }
+   lock.unlock();
+   const uint64_t waited = now_ns() - start;
+@@ -2210,6 +2274,7 @@ void shutdown_pipeline_cache() {
+   g_rebuildEnhBits.reset();
+   g_rebuildPending = 0;
+   g_pipelines.clear();
++  g_lastUsed.clear(); // 0242
+   gx::clear_shader_module_cache(); // 0227
+   g_knownPipelines.clear();
+   g_pipelineLayoutKey.reset();
+@@ -2254,6 +2319,7 @@ bool try_get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
+   if (it == g_pipelines.end() || !it->second.main) {
+     return false;
+   }
++  note_pipeline_used(ref); // 0242
+   pipeline = it->second;
+   return true;
+ }
+@@ -2308,6 +2374,7 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline, const char* what)
+     const auto it = g_pipelines.find(ref);
+     if (it != g_pipelines.end()) {
+       if (it->second.main) {
++        note_pipeline_used(ref); // 0242
+         pipeline = it->second;
+         return true;
+       }
+@@ -2833,7 +2900,9 @@ void aurora_pipeline_cache_get_stats(AuroraPipelineStats* out) {
+   {
+     std::lock_guard lock{g_pipelineMutex};
+     out->pending = static_cast<uint32_t>(g_pendingPipelines.size());
++    out->livePipelines = static_cast<uint32_t>(g_pipelines.size()); // 0242
+   }
++  out->evicted = g_evicted.load(std::memory_order_relaxed); // 0242
+   out->demandCreated = g_demandCreated.load(std::memory_order_relaxed);
+   out->stalledDraws = g_stalledDraws.load(std::memory_order_relaxed);
+   out->stallNs = g_stallNs.load(std::memory_order_relaxed);
+@@ -2868,8 +2937,10 @@ void aurora_pipeline_cache_set_wait(bool enabled) { g_waitForPipelines = enabled
+ 
+ void aurora_pipeline_cache_set_threads(uint32_t threads) { g_requestedThreads = std::min(threads, 32u); }
+ 
+ void aurora_pipeline_cache_set_precache(bool enabled) { g_precacheEnabled = enabled; }
+ 
++void aurora_pipeline_cache_set_live_limit(uint32_t maxLive) { g_liveLimit = maxLive; }
++
+ void aurora_pipeline_cache_note_crash(void) {
+   // 0231: called from a crash handler: one store into the mapped journal (the OS writes the page
+   // back after the process dies).

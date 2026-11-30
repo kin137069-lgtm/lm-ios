@@ -367,6 +367,13 @@ struct MobileSettings {
     int touchSize = 100;        // percent, 70..150
     bool floatingStick = false; // Control Stick: fixed, or appears where the thumb lands
     bool haptics = true;        // taps on the touch controls and the game's rumble on the phone
+    // Drag to aim (touch_pad.cpp): drag on empty screen aims the flashlight / Poltergust
+    // (the C-Stick's job) instead of the on-screen C-Stick. There is no camera to control in
+    // this game (fixed per room); the drag is positional: displacement -> deflection.
+    bool dragAim = false;       // Camera control: 0 C-Stick (on screen), 1 Drag
+    float dragSensitivity = 1.0f; // 0.25..3.0, full deflection at ~120 pt of drag
+    bool dragInvertX = false;   // drag left aims left (off) or right (on)
+    bool dragInvertY = false;   // drag up aims up (off) or down (on)
 };
 
 struct Settings {

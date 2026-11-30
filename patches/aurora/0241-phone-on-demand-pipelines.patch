@@ -1,0 +1,106 @@
+diff --git a/include/aurora/pipeline_cache.h b/include/aurora/pipeline_cache.h
+--- a/include/aurora/pipeline_cache.h
++++ b/include/aurora/pipeline_cache.h
+@@ -85,6 +85,12 @@ void aurora_pipeline_cache_set_wait(bool enabled);
+ /** Worker threads compiling pipelines (default: half the hardware threads, 1..8). Takes effect
+  *  at initialization; call before aurora_initialize. */
+ void aurora_pipeline_cache_set_threads(uint32_t threads);
++/** 0241: background precaching of the known pipeline set (default true). False turns it off:
++ *  the known set is never rebuilt, so pipelines are created only when a draw needs them
++ *  (demandCreated). The phone build runs with it off: ~3,000 live pipelines do not fit in
++ *  4 GB of RAM. The shipped list still seeds the known set, so turning it back on rebuilds
++ *  the full set. Takes effect on the next rebuild check; call before the first frame. */
++void aurora_pipeline_cache_set_precache(bool enabled);
+ /** 0227: true lets all hardware threads but one create pipelines (default count otherwise), e.g.
+  *  while the application waits for a batch that loads from the shader cache (CPU bound, nothing
+  *  else running). The stats' workerThreads is the number currently taking work. */
+diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
+--- a/lib/gfx/pipeline_cache.cpp
++++ b/lib/gfx/pipeline_cache.cpp
+@@ -73,6 +73,9 @@ static std::atomic<uint32_t> g_seeded{0};
+ static std::atomic_bool g_pipelineLog{false};
+ static std::atomic_bool g_waitForPipelines{true};
+ static std::atomic<uint32_t> g_droppedDraws{0};
++// 0241: background precaching on/off (aurora_pipeline_cache_set_precache). The phone build
++// turns it off: pipelines are created on demand only, so the startup rebuild never runs.
++static std::atomic_bool g_precacheEnabled{true};
+ // 0221: draws skipped for a missing pipeline (any pass): counted per second for the log, and the
+ // first skip of each pipeline is logged with what is known about its config (the MISS detail of
+ // on-demand pipelines, kept for that).
+@@ -2084,28 +2087,38 @@ void rebuild_pipeline_cache() {
+   const uint32_t enhBits = enhanced::precache_bits();
+   g_rebuildAccuracy = accuracy;
+   g_rebuildEnhBits = enhBits;
+-  absl::flat_hash_set<HashType> seen;
+-  seen.reserve(known.size() * 4);
+-  const uint32_t before = g_precacheTotal.load();
+-  g_inRebuild = true;
+-  for (const auto& pipeline : known) {
+-    std::visit(
+-        [&](const auto& config) {
+-          if constexpr (std::is_same_v<std::decay_t<decltype(config)>, gx::PipelineConfig>) {
+-            queue_gx_variants(config, accuracy, enhBits, &seen);
+-          } else {
+-            if (is_quarantined(xxh3_hash(config, static_cast<HashType>(pipeline.type)))) {
+-              return;
+-            }
+-            resolve_pipeline(pipeline.type, config, scene, PipelinePriority::Background);
+-            if (offscreen.key != scene.key) {
+-              resolve_pipeline(pipeline.type, config, offscreen, PipelinePriority::Background);
++  // 0241: with precaching off (the phone build) the known set is never queued: pipelines are
++  // created on demand only. The layout/accuracy keys above are still recorded, so a later
++  // rebuild (if precaching is turned back on) only queues what changed. The enhanced-lighting
++  // prewarm below still runs either way (it is a no-op with enhanced lighting off).
++  if (g_precacheEnabled.load(std::memory_order_relaxed)) {
++    absl::flat_hash_set<HashType> seen;
++    seen.reserve(known.size() * 4);
++    const uint32_t before = g_precacheTotal.load();
++    g_inRebuild = true;
++    for (const auto& pipeline : known) {
++      std::visit(
++          [&](const auto& config) {
++            if constexpr (std::is_same_v<std::decay_t<decltype(config)>, gx::PipelineConfig>) {
++              queue_gx_variants(config, accuracy, enhBits, &seen);
++            } else {
++              if (is_quarantined(xxh3_hash(config, static_cast<HashType>(pipeline.type)))) {
++                return;
++              }
++              resolve_pipeline(pipeline.type, config, scene, PipelinePriority::Background);
++              if (offscreen.key != scene.key) {
++                resolve_pipeline(pipeline.type, config, offscreen, PipelinePriority::Background);
++              }
+             }
+-          }
+-        },
+-        pipeline.config);
++          },
++          pipeline.config);
++    }
++    g_inRebuild = false;
++    Log.info("Pipeline precache: {} known configs -> {} configs for accuracy {:#x} enhanced {:#x}, {} new pipelines queued",
++             known.size(), seen.size(), accuracy, enhBits, g_precacheTotal.load() - before);
++  } else {
++    Log.info("Pipeline precache: disabled (on-demand only); {} known configs not queued", known.size());
+   }
+-  g_inRebuild = false;
+   // 0223: enhanced lighting's own passes (not GX pipelines) are built alongside; the startup hold
+   // (rebuildPending) waits for them too.
+   ++g_rebuildPending;
+@@ -2118,8 +2131,6 @@ void rebuild_pipeline_cache() {
+     --g_rebuildPending;
+   }
+   ++g_rebuildCount;
+-  Log.info("Pipeline precache: {} known configs -> {} configs for accuracy {:#x} enhanced {:#x}, {} new pipelines queued",
+-           known.size(), seen.size(), accuracy, enhBits, g_precacheTotal.load() - before);
+   if (g_gpuCachePruneArmed) {
+     // Prune unused Dawn cache entries once everything queued so far has been built.
+     g_gpuCachePruneArmed = false;
+@@ -2857,6 +2868,8 @@ void aurora_pipeline_cache_set_wait(bool enabled) { g_waitForPipelines = enabled
+ 
+ void aurora_pipeline_cache_set_threads(uint32_t threads) { g_requestedThreads = std::min(threads, 32u); }
+ 
++void aurora_pipeline_cache_set_precache(bool enabled) { g_precacheEnabled = enabled; }
++
+ void aurora_pipeline_cache_note_crash(void) {
+   // 0231: called from a crash handler: one store into the mapped journal (the OS writes the page
+   // back after the process dies).

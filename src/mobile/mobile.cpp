@@ -55,6 +55,7 @@ constexpr int kFrameRates[] = {30, 60, 120};
 constexpr const char* kUiSizeLabels[] = {"Small", "Default", "Large"};
 constexpr float kUiSizeMultipliers[] = {0.85f, 1.0f, 1.2f};
 constexpr const char* kStickLabels[] = {"Fixed", "Floating"};
+constexpr const char* kAimLabels[] = {"C-Stick", "Drag"};
 
 port::MobileSettings& ms() { return port::settings().mobile; }
 
@@ -581,6 +582,29 @@ bool drawSettingsTab() {
         }
         recomp::menu::ItemTooltip("Fixed stays in its place; Floating appears where your thumb lands on the left side.");
     }
+    {
+        // Drag to aim: the C-Stick's job (aiming the flashlight / Poltergust) by dragging on
+        // empty screen instead of the on-screen stick. This game has no moving camera.
+        int aim = m.dragAim ? 1 : 0;
+        if (recomp::menu::Combo("Camera control", &aim, kAimLabels, 2)) {
+            m.dragAim = aim == 1;
+            any = true;
+            note("Camera Control", kAimLabels, aim);
+        }
+        recomp::menu::ItemTooltip("C-Stick shows the on-screen stick; Drag hides it and a drag on empty screen aims instead.");
+    }
+    if (m.dragAim) {
+        any |= recomp::menu::SliderFloat("Drag sensitivity", &m.dragSensitivity, 0.25f, 3.0f, "%.2fx");
+        recomp::menu::ItemTooltip("How far a drag aims: 1.00x is full deflection at about 120 points of drag. Higher is faster.");
+        any |= recomp::menu::Checkbox("Invert drag X", &m.dragInvertX);
+        recomp::menu::ItemTooltip("Drag left aims left, or right when inverted.");
+        any |= recomp::menu::Checkbox("Invert drag Y", &m.dragInvertY);
+        recomp::menu::ItemTooltip("Drag up aims up, or down when inverted.");
+    }
+    if (recomp::menu::Button("Edit controls")) {
+        touch::setEditing(true);
+    }
+    recomp::menu::ItemTooltip("Move and resize the touch controls: tap a control to select it, drag to move it, use the Size slider. Done saves.");
     any |= recomp::menu::Checkbox("Vibration", &m.haptics);
     recomp::menu::ItemTooltip("Taps on the touch controls, and the game's rumble while you play with them.");
 

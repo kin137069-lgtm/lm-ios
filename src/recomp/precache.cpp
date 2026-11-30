@@ -48,11 +48,12 @@ std::filesystem::path exeDir() {
 void configure() {
     // LM_PIPELINE_THREADS=<n>: pipeline compile threads (default: half the hardware threads, 1..8).
     if (const char* t = std::getenv("LM_PIPELINE_THREADS")) aurora_pipeline_cache_set_threads(uint32_t(std::atoi(t)));
-    // Phone (src/mobile): half of a 6-core iPhone (3 threads) took 130 s for the first start's
-    // 3,000 shaders; all cores but one while "Preparing shaders" holds the game (the threads are
-    // idle in play once the shaders are built).
+    // Phone (src/mobile): one compile thread, slow and easy — the shader compiler needs much
+    // memory per thread, and the 4 GB phone cannot afford several. (It used to be all cores
+    // but one: 130 s for the first start's 3,000 shaders. With on-demand pipelines there is
+    // no startup batch any more, so one thread is enough and the game stays under its RAM cap.)
     else if (mobile::enabled())
-        aurora_pipeline_cache_set_threads(std::max(2u, std::thread::hardware_concurrency() - 1));
+        aurora_pipeline_cache_set_threads(1);
     // LM_CRASH_AT=<seconds> (test aid, crash journal): abort() that long after startup, a real crash
     // as far as the crash handler and the pipeline crash journal can tell (Aurora 0231).
     if (const char* c = std::getenv("LM_CRASH_AT")) {
@@ -69,6 +70,15 @@ void init() {
     // wait for its pipeline, and a summary line every 5 s with the worst frame time.
     sLog = std::getenv("LM_PIPELINE_LOG") != nullptr;
     aurora_pipeline_cache_set_log(sLog);
+    // Phone (src/mobile, Aurora 0241/0242): no startup precache — pipelines are built on
+    // demand only — and at most 1,000 live pipelines in RAM (~1.4 GB), the rest rebuilding
+    // from Dawn's disk shader cache when a draw needs them. The shipped list still seeds the
+    // known set below, so a later rebuild (if precaching is ever turned back on) has the full
+    // list. (LM_PIPELINE_THREADS / LM_PRECACHE below still override for testing.)
+    if (mobile::enabled()) {
+        aurora_pipeline_cache_set_precache(false);
+        aurora_pipeline_cache_set_live_limit(1000);
+    }
     // LM_PIPELINE_WAIT=0 (testing): skip draws whose pipeline is not ready, as Aurora did before
     // patch 0013 (reproduces the first-run flicker).
     if (const char* w = std::getenv("LM_PIPELINE_WAIT"); w && std::atoi(w) == 0) aurora_pipeline_cache_set_wait(false);
