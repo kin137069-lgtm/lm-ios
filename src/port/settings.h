@@ -370,7 +370,11 @@ struct MobileSettings {
     // Drag to aim (touch_pad.cpp): drag on empty screen aims the flashlight / Poltergust
     // (the C-Stick's job) instead of the on-screen C-Stick. There is no camera to control in
     // this game (fixed per room); the drag is positional: displacement -> deflection.
-    bool dragAim = false;       // Camera control: 0 C-Stick (on screen), 1 Drag
+    // On by default (build 2): a fresh install aims by dragging. dragAimSet records an
+    // explicit choice in the menu, so the build-2 migration (mobile.cpp) only flips
+    // installs that never chose a camera control themselves.
+    bool dragAim = true;        // Camera control: 0 C-Stick (on screen), 1 Drag
+    bool dragAimSet = false;    // the player changed "Camera control" in the menu
     float dragSensitivity = 1.0f; // 0.25..3.0, full deflection at ~120 pt of drag
     bool dragInvertX = false;   // drag left aims left (off) or right (on)
     bool dragInvertY = false;   // drag up aims up (off) or down (on)

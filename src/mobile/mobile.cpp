@@ -279,6 +279,18 @@ void beforeAurora() {
         sessionlog::line("settings", "first start: phone defaults (60 fps, %s for %lld MB RAM) saved",
                          kResolutionLabels[s.mobile.resolution], ram);
     }
+    if (s.mobile.version < 2) {
+        // Build 2: drag-to-aim is the default. A build-1 settings.ini already holds
+        // drag_aim=false (its first-start save writes every field), so the new struct
+        // default alone would not reach an existing install: flip installs that never
+        // chose a camera control themselves, and keep an explicit choice (dragAimSet
+        // is written when the "Camera control" row changes).
+        if (!s.mobile.dragAimSet) s.mobile.dragAim = true;
+        s.mobile.version = 2;
+        port::saveSettings();
+        sessionlog::line("settings", "camera control: drag-to-aim is now the default (drag_aim %s)",
+                         s.mobile.dragAim ? "on" : "off (kept the player's choice)");
+    }
     // Metal presents with the display's refresh: VSync is always on on a phone.
     s.video.vsync = true;
     s.video.fullscreen = true;
@@ -588,6 +600,7 @@ bool drawSettingsTab() {
         int aim = m.dragAim ? 1 : 0;
         if (recomp::menu::Combo("Camera control", &aim, kAimLabels, 2)) {
             m.dragAim = aim == 1;
+            m.dragAimSet = true;  // an explicit choice: the build-2 migration must keep it
             any = true;
             note("Camera Control", kAimLabels, aim);
         }
@@ -604,7 +617,8 @@ bool drawSettingsTab() {
     if (recomp::menu::Button("Edit controls")) {
         touch::setEditing(true);
     }
-    recomp::menu::ItemTooltip("Move and resize the touch controls: tap a control to select it, drag to move it, use the Size slider. Done saves.");
+    recomp::menu::ItemTooltip("Move and resize the touch controls: tap a control to select it, drag to move it, use the Size slider. Done saves. "
+                              "The gear button at the top of the screen opens this too.");
     any |= recomp::menu::Checkbox("Vibration", &m.haptics);
     recomp::menu::ItemTooltip("Taps on the touch controls, and the game's rumble while you play with them.");
 
