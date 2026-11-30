@@ -381,7 +381,7 @@ struct MobileSettings {
     // installs that never chose a camera control themselves.
     bool dragAim = true;        // Camera control: 0 C-Stick (on screen), 1 Drag
     bool dragAimSet = false;    // the player changed "Camera control" in the menu
-    float dragSensitivity = 1.0f; // 0.25..3.0, full deflection at ~600 pt/s of finger travel
+    float dragSensitivity = 1.0f; // 0.25..3.0, full deflection at ~300 pt/s of finger travel
     bool dragInvertX = false;   // drag left aims left (off) or right (on)
     bool dragInvertY = false;   // drag up aims up (off) or down (on)
 };

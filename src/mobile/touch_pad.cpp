@@ -370,12 +370,17 @@ ImRect sEditorRect{};         // the editor panel's rectangle (screen units): ta
 // room), and the drag is NOT positional: the game turns a held C-stick deflection into
 // continuous rotation (hold left and Luigi keeps spinning), so a held finger must not hold
 // a deflection. The deflection is only refreshed by move events; draw() returns the C-stick
-// to neutral once the finger has stopped moving (see the still-finger check there).
+// to neutral once the finger has stopped moving, but the drag session stays alive until the
+// finger lifts, so moving again after a pause aims again without retouching (see the
+// still-finger check there). A slow drag must still register: full deflection is at
+// kDragFullVel points per second of finger travel, so at sensitivity 1.0 a 100 pt/s drag
+// is a third of full deflection and even ~20 pt/s clears the dead zone (build 3 used
+// 600 pt/s with a 5% dead zone, so a slow drag did almost nothing and felt unresponsive).
 SDL_FingerID sDragFinger = 0;  // finger aiming by drag (0 = none)
 ImVec2 sDragLast{};            // where the drag finger was on its last move (screen units)
 double sDragLastTime = 0;      // when that move arrived
-constexpr float kDragFullVel = 600.0f;  // drag speed (pt/s) for full C-stick deflection
-constexpr float kDragDead = 0.05f;      // dead zone, fraction of full deflection
+constexpr float kDragFullVel = 300.0f;  // drag speed (pt/s) for full C-stick deflection
+constexpr float kDragDead = 0.02f;      // dead zone, fraction of full deflection
 bool sDrawnOnce = false;       // draw() has run: the game is up (not the disc page)
 
 void resetLayout() { sLayout.clear(); }
@@ -460,13 +465,20 @@ void resetControl(int idx) {
 // kDragFullVel points per second of finger travel), with its own dead zone. Sensitivity is
 // read fresh on every move. A finger that stops moving stops aiming: move events are the
 // only thing refreshing the deflection, and draw() zeroes it once none arrive for ~50 ms.
+// A move after a still pause re-aims at once: the pause zeroes the output but never ends
+// the drag session, so the finger does not need to lift and retouch.
 void aimDrag(ImVec2 p) {
     const double t = now();
-    const double dt = t - sDragLastTime;
+    double dt = t - sDragLastTime;
     sDragLastTime = t;
     const ImVec2 d(p.x - sDragLast.x, p.y - sDragLast.y);
     sDragLast = p;
     if (dt <= 0.0005) return;  // no time passed: keep the last deflection
+    // A move after a still pause arrives with a dt that spans the pause, but the finger
+    // was not moving during it (move events would have arrived if it were): the
+    // displacement happened in the last frame, so clamp dt there. Without this the first
+    // move after a pause aims far slower than the finger is actually moving.
+    if (dt > 0.05) dt = 0.05;
     const float sens = ms().dragSensitivity;
     float x = float(d.x / dt) / kDragFullVel * 100.0f * sens;
     float y = float(-d.y / dt) / kDragFullVel * 100.0f * sens;  // up is positive on the pad
@@ -1448,11 +1460,19 @@ void draw() {
     updateSafeArea();
     // Drag to aim: the deflection is only refreshed by move events (aimDrag), so a drag
     // finger that stopped moving must stop aiming — otherwise the game keeps turning Luigi
-    // (a held C-stick deflection is continuous rotation). Same when Drag was turned off or
-    // a controller connected mid-drag: return the C-stick to neutral.
-    if (sDragFinger != 0 && (!ms().dragAim || sPadConnected || now() - sDragLastTime > 0.05)) {
-        sDragFinger = 0;
-        sCX = sCY = 0;
+    // (a held C-stick deflection is continuous rotation). But a still finger is NOT the end
+    // of the drag: only the output is zeroed, the session stays alive until the finger
+    // lifts, so moving again after a pause aims again without retouching (build 3 ended
+    // the session here, and later moves from the same finger were dropped). The session
+    // itself ends when Drag is turned off, a controller connects, or the menu opens
+    // mid-drag: then the C-stick returns to neutral too.
+    if (sDragFinger != 0) {
+        if (!ms().dragAim || sPadConnected || recomp::menu::isOpen()) {
+            sDragFinger = 0;
+            sCX = sCY = 0;
+        } else if (now() - sDragLastTime > 0.05) {
+            sCX = sCY = 0;  // still finger: stop aiming, keep the session
+        }
     }
     const bool show = ms().touchControls && !sPadConnected;
     if (show != sVisible) {

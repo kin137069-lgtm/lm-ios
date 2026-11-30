@@ -619,7 +619,7 @@ bool drawSettingsTab() {
     }
     if (m.dragAim) {
         any |= recomp::menu::SliderFloat("Drag sensitivity", &m.dragSensitivity, 0.25f, 3.0f, "%.2fx");
-        recomp::menu::ItemTooltip("How fast a drag aims: 1.00x is full deflection at about 600 points per second of finger travel. Higher is faster. The aim only moves while the finger moves.");
+        recomp::menu::ItemTooltip("How fast a drag aims: 1.00x is full deflection at about 300 points per second of finger travel. Higher is faster. The aim only moves while the finger moves.");
         any |= recomp::menu::Checkbox("Invert drag X", &m.dragInvertX);
         recomp::menu::ItemTooltip("Drag left aims left, or right when inverted.");
         any |= recomp::menu::Checkbox("Invert drag Y", &m.dragInvertY);
