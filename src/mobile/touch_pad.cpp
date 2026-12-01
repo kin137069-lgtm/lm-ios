@@ -17,7 +17,8 @@
 // Layout editor (F1 > iPhone > "Edit controls"): tap a control to select it, drag to move
 // it, a Size slider resizes it 0.5x-2.0x; saved in settings.ini [mobile.touch]. Drag to aim (Camera control = Drag, on by default)
 // hides the on-screen C-Stick: a drag on empty screen aims the flashlight / Poltergust
-// instead (this game has no moving camera). The drag is velocity-based: the aim only moves
+// instead (this game has no moving camera), and a finger holding A or R can also slide to
+// aim while the button stays held. The drag is velocity-based: the aim only moves
 // while the finger moves, and stops when the finger stops (the game turns a held C-stick
 // deflection into continuous rotation, so holding a deflection would keep spinning Luigi).
 #include "mobile/touch_pad.h"
@@ -381,8 +382,17 @@ ImRect sEditorRect{};         // the editor panel's rectangle (screen units): ta
 // is a third of full deflection and even ~20 pt/s clears the dead zone (build 3 used
 // 600 pt/s with a 5% dead zone, so a slow drag did almost nothing and felt unresponsive).
 SDL_FingerID sDragFinger = 0;  // finger aiming by drag (0 = none)
-ImVec2 sDragLast{};            // where the drag finger was on its last move (screen units)
-double sDragLastTime = 0;      // when that move arrived
+// Per-finger aim state: the drag finger and any finger sliding on A/R share one aim
+// (velocity-based, full at kDragFullVel). Each aiming finger tracks its own last
+// position and time, so the thumb holding A aims from its own movement while another
+// finger drags on empty screen — both feed the same C-stick output.
+struct AimState {
+    ImVec2 last{};        // where the finger was on its last move (screen units)
+    double lastTime = 0;  // when that move arrived
+    bool logged = false;  // the "slide-aim on <control>" line was written for this hold
+};
+std::map<SDL_FingerID, AimState> sAim;  // fingers currently aiming (drag + slide-aim)
+double sAimLastTime = 0;  // when any aiming finger last fed the C-stick (still-finger check)
 constexpr float kDragFullVel = 300.0f;  // drag speed (pt/s) for full C-stick deflection
 constexpr float kDragDead = 0.02f;      // dead zone, fraction of full deflection
 bool sDrawnOnce = false;       // draw() has run: the game is up (not the disc page)
@@ -465,18 +475,28 @@ void resetControl(int idx) {
     resizeControl(c);
 }
 
-// Drag to aim: the drag finger's movement -> C-stick deflection (velocity, full at
+// Drag to aim: an aiming finger's movement -> C-stick deflection (velocity, full at
 // kDragFullVel points per second of finger travel), with its own dead zone. Sensitivity is
 // read fresh on every move. A finger that stops moving stops aiming: move events are the
 // only thing refreshing the deflection, and draw() zeroes it once none arrive for ~50 ms.
 // A move after a still pause re-aims at once: the pause zeroes the output but never ends
-// the drag session, so the finger does not need to lift and retouch.
-void aimDrag(ImVec2 p) {
+// the session, so the finger does not need to lift and retouch. The finger may be the
+// drag finger (empty screen) or a finger sliding on A/R (slide to aim); both feed the
+// same output from their own last position.
+void aimDrag(SDL_FingerID f, ImVec2 p) {
     const double t = now();
-    double dt = t - sDragLastTime;
-    sDragLastTime = t;
-    const ImVec2 d(p.x - sDragLast.x, p.y - sDragLast.y);
-    sDragLast = p;
+    auto it = sAim.find(f);
+    if (it == sAim.end()) {
+        // First move for this finger: anchor here, feed nothing yet (no delta to measure).
+        sAim[f] = AimState{p, t, false};
+        return;
+    }
+    AimState& a = it->second;
+    double dt = t - a.lastTime;
+    a.lastTime = t;
+    const ImVec2 d(p.x - a.last.x, p.y - a.last.y);
+    a.last = p;
+    sAimLastTime = t;
     if (dt <= 0.0005) return;  // no time passed: keep the last deflection
     // A move after a still pause arrives with a dt that spans the pause, but the finger
     // was not moving during it (move events would have arrived if it were): the
@@ -512,7 +532,9 @@ void build() {
          .hidden = ms().dpadHidden});
     // Right hand, phone-like: two big buttons on the bottom row, A (action) and R (hold to
     // vacuum), with smaller B above between them. The drag-to-aim area is the empty centre of
-    // the screen, so holding R with one finger and dragging with another never fight.
+    // the screen, so holding R with one finger and dragging with another never fight — and
+    // a finger holding A or R can slide to aim instead (slide to aim), so two thumbs do
+    // move + vacuum + aim with no third finger.
     add({.kind = Kind::Round, .name = "A", .bit = PAD_BUTTON_A, .anchor = Anchor::BR, .off = {-290, 300}, .size = 200, .accent = kGreenA,
          .tinted = true, .text = "A", .face = true});
     add({.kind = Kind::Trigger, .name = "R", .bit = PAD_TRIGGER_R, .anchor = Anchor::BR, .off = {-600, 300}, .size = 200, .size2 = 150,
@@ -663,6 +685,11 @@ void dpadRepeat(Control& c) {
     }
 }
 
+// Slide to aim: a finger holding A (vacuum) or R (flashlight) aims by sliding, so the
+// same thumb vacuums and aims — move + vacuum + aim need two thumbs, not a third finger.
+// B is a face button too, but it does nothing in normal play, so only A and R arm it.
+bool slideAims(const Control& c) { return c.bit == PAD_BUTTON_A || c.rightTrigger; }
+
 void controlDown(int idx, SDL_FingerID f, ImVec2 p) {
     Control& c = sCtl[size_t(idx)];
     c.owned = true;
@@ -671,6 +698,7 @@ void controlDown(int idx, SDL_FingerID f, ImVec2 p) {
     if (c.kind != Kind::Stick && c.kind != Kind::DPad) c.ripple = 0.0f;
     sOwner[f] = idx;
     sFingerPos[f] = p;  // "Show touch points": this finger's position
+    if (ms().dragAim && slideAims(c)) sAim[f] = AimState{p, now(), false};  // slide-to-aim anchor
     switch (c.kind) {
     case Kind::Stick:
         if (!c.cStick && ms().floatingStick) c.c = p;
@@ -871,8 +899,7 @@ bool begin(SDL_FingerID f, ImVec2 p) {
     // (Not on the disc page: draw() has not run there yet. Not with a controller attached.)
     if (ms().dragAim && !recomp::menu::isOpen() && sDrawnOnce && !sPadConnected && sDragFinger == 0) {
         sDragFinger = f;
-        sDragLast = p;
-        sDragLastTime = now();
+        sAim[f] = AimState{p, now(), false};
         sFingerPos[f] = p;  // "Show touch points": this finger's position
         sCX = sCY = 0;
         return true;
@@ -899,7 +926,7 @@ bool move(SDL_FingerID f, ImVec2 p) {
     }
     // Drag to aim.
     if (f == sDragFinger && sDragFinger != 0) {
-        aimDrag(p);
+        aimDrag(f, p);
         return true;
     }
     const auto it = sOwner.find(f);
@@ -908,6 +935,18 @@ bool move(SDL_FingerID f, ImVec2 p) {
         return false;
     }
     Control& c = sCtl[size_t(it->second)];
+    // Slide to aim: a finger holding A or R aims by sliding (same velocity feel as the
+    // drag), while the button stays held — the vacuum keeps running while the thumb
+    // steers. Sliding off A onto B still switches the press (below); the slide aimed
+    // until the switch, and the new hold does not aim (B does nothing in normal play).
+    if (slideAims(c) && ms().dragAim && !recomp::menu::isOpen() && !sPadConnected) {
+        auto ait = sAim.find(f);
+        if (ait != sAim.end() && !ait->second.logged) {
+            ait->second.logged = true;
+            sessionlog::line("touch", "slide-aim on %s", c.name);
+        }
+        aimDrag(f, p);
+    }
     switch (c.kind) {
     case Kind::Stick: setStick(c, p); break;
     case Kind::DPad: dpadDrag(c, p); break;
@@ -933,6 +972,7 @@ bool move(SDL_FingerID f, ImVec2 p) {
 
 bool end(SDL_FingerID f) {
     sFingerPos.erase(f);  // "Show touch points": the finger is gone, its marker goes too
+    sAim.erase(f);  // a drag / slide-aim in progress ends with the finger
     const bool ignored = std::find(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f) != sIgnoreUntilUp.end();
     sIgnoreUntilUp.erase(std::remove(sIgnoreUntilUp.begin(), sIgnoreUntilUp.end(), f), sIgnoreUntilUp.end());
     // Layout editor: the moved position is saved when the drag ends.
@@ -1371,6 +1411,7 @@ void releaseAll() {
     }
     sHeld = 0;
     sStickX = sStickY = sCX = sCY = 0;
+    sAim.clear();  // any drag / slide-aim in progress ends with the controls
     sTrigL = sTrigR = 0;
     if (sMouseDown) mouseUp();
 }
@@ -1398,8 +1439,7 @@ bool handleEvent(const SDL_Event& ev) {
             // Drag to aim: the mouse is the drag finger.
             if (ms().dragAim && !recomp::menu::isOpen() && sDrawnOnce && !sPadConnected && sDragFinger == 0) {
                 sDragFinger = kMouseFinger;
-                sDragLast = p;
-                sDragLastTime = now();
+                sAim[kMouseFinger] = AimState{p, now(), false};
                 sFingerPos[kMouseFinger] = p;  // "Show touch points": this finger's position
                 sCX = sCY = 0;
                 return true;
@@ -1420,22 +1460,29 @@ void draw() {
     sDrawnOnce = true;  // the game is up (the disc page never draws): drag to aim may start
     pollPhysicalPad();
     updateSafeArea();
-    // Drag to aim: the deflection is only refreshed by move events (aimDrag), so a drag
-    // finger that stopped moving must stop aiming — otherwise the game keeps turning Luigi
-    // (a held C-stick deflection is continuous rotation). But a still finger is NOT the end
-    // of the drag: only the output is zeroed, the session stays alive until the finger
-    // lifts, so moving again after a pause aims again without retouching (build 3 ended
-    // the session here, and later moves from the same finger were dropped). The session
-    // itself ends when Drag is turned off, a controller connects, or the menu opens
-    // mid-drag: then the C-stick returns to neutral too.
-    if (sDragFinger != 0) {
-        if (!ms().dragAim || sPadConnected || recomp::menu::isOpen()) {
+    // Drag to aim / slide to aim: the deflection is only refreshed by move events
+    // (aimDrag), so an aiming finger that stopped moving must stop aiming — otherwise
+    // the game keeps turning Luigi (a held C-stick deflection is continuous rotation).
+    // But a still finger is NOT the end of the session: only the output is zeroed, the
+    // session stays alive until the finger lifts, so moving again after a pause aims
+    // again without retouching (build 3 ended the session here, and later moves from
+    // the same finger were dropped). The check covers EVERY aiming finger (the drag
+    // finger and any finger sliding on A/R): the output is zeroed only when none of
+    // them has moved recently. The session itself ends when Drag is turned off, a
+    // controller connects, or the menu opens mid-aim: then the C-stick returns to
+    // neutral too. (When Drag is off the on-screen C-Stick drives sCX/sCY itself, so
+    // the output is only zeroed here when aim state exists to clear.)
+    if (!ms().dragAim || sPadConnected || recomp::menu::isOpen()) {
+        if (sDragFinger != 0) {
             sFingerPos.erase(sDragFinger);  // "Show touch points": its marker goes too
             sDragFinger = 0;
-            sCX = sCY = 0;
-        } else if (now() - sDragLastTime > 0.05) {
-            sCX = sCY = 0;  // still finger: stop aiming, keep the session
         }
+        if (!sAim.empty()) {
+            sAim.clear();
+            sCX = sCY = 0;
+        }
+    } else if (now() - sAimLastTime > 0.05) {
+        sCX = sCY = 0;  // still fingers: stop aiming, keep the sessions
     }
     const bool show = ms().touchControls && !sPadConnected;
     if (show != sVisible) {
